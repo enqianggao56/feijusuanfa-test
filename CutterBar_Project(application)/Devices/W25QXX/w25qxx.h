@@ -1,0 +1,122 @@
+
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file          :   
+  * @brief         :   
+  *                  
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Define to prevent recursive inclusion -------------------------------------*/
+#ifndef __W25QXX_H__
+#define __W25QXX_H__
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Includes ------------------------------------------------------------------*/
+#include "app_cfg.h"  
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+/* Exported types ------------------------------------------------------------*/
+/* USER CODE BEGIN ET */
+
+/* USER CODE END ET */
+
+/* Exported constants --------------------------------------------------------*/
+/* USER CODE BEGIN EC */
+ //extern uint8_t *W25QXX_Buff;
+/* USER CODE END EC */
+
+/* Exported macro ------------------------------------------------------------*/
+/* USER CODE BEGIN EM */
+
+/* USER CODE END EM */
+
+/* Exported value ------------------------------------------------------------*/
+/* USER CODE BEGIN EV */
+
+/* USER CODE END EV */
+
+/* Private defines -----------------------------------------------------------*/
+/* USER CODE BEGIN Private defines */
+#define FLASH_PAGE_MAX      256
+#define FLASH_SECTOR_MAX    4096
+
+//W25X系列/Q系列芯片型号列表
+#define W25Q40              0XEF12  
+#define W25Q80              0XEF13  
+#define W25Q16              0XEF14
+#define W25Q32              0XEF15
+#define W25Q64              0XEF16
+#define W25Q128             0XEF17
+
+//指令表
+#define W25X_WriteEnable      0x06 
+#define W25X_WriteDisable     0x04 
+
+#define W25X_ReadStatusReg    0x05 
+#define W25X_WriteStatusReg   0x01 
+
+#define W25X_ReadData         0x03 
+#define W25X_FastReadData     0x0B 
+#define W25X_FastReadDual     0x3B 
+
+#define W25X_PageProgram      0x02 
+
+#define W25X_BlockErase       0xD8 
+#define W25X_SectorErase      0x20 
+#define W25X_ChipErase        0x60
+
+#define W25X_PowerDown        0xB9 
+#define W25X_ReleasePowerDown 0xAB 
+
+#define W25X_PowerDeviceID    0xAB 
+#define W25X_DeviceID         0x90 
+#define W25X_JedecID          0x9F 
+#define W25X_UniqueNumberID   0x4B 
+
+/* USER CODE END Private defines */
+
+/* Exported functions prototypes ---------------------------------------------*/
+/* USER CODE BEGIN EFP */
+uint8_t W25QXX_Init(void);
+uint8_t W25QXX_Exit(void);
+
+uint16_t W25QXX_ReadID(uint8_t* tmp_id);  //读取FLASH ID
+void W25QXX_UniqueID(uint8_t* tmp_id);
+void W25QXX_ManufacturerID(uint8_t* tmp_id);
+  
+uint8_t W25QXX_ReadSR(void); //读取状态寄存器 
+void W25QXX_Write_SR(uint8_t sr); //写状态寄存器
+
+void W25QXX_Write_Enable(void); //写使能 
+void W25QXX_Write_Disable(void);  //写保护
+
+void W25QXX_Erase_Chip(void); //整片擦除
+void W25QXX_Erase_Sector(uint32_t Dst_Addr); //扇区擦除
+void W25QXX_Wait_Busy(void);  //等待空闲
+
+void W25QXX_PowerDown(void);  //进入掉电模式
+void W25QXX_Wakeup(void); //唤醒
+
+void W25QXX_Write(uint32_t WriteAddr, uint8_t* pBuffer,uint16_t len);
+void W25QXX_Read(uint32_t ReadAddr, uint8_t* pBuffer,uint16_t len);
+void W25QXX_Rewrite(uint32_t WriteAddr, uint8_t* pBuffer,uint16_t len);
+
+/* USER CODE END EFP */
+
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif 
+
+/************************ (C) COPYRIGHT  *****END OF FILE****/

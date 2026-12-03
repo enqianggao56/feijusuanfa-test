@@ -1,0 +1,32 @@
+# Keil build output and generated machine-specific build script
+/CutterBar_Project(application)/MDK-ARM/CutterBar/
+/CutterBar_Project(application)/MDK-ARM/Listngs/
+/CutterBar_Project(application)/MDK-ARM/CutterBar.BAT
+*.uvguix.*
+
+# Altium previews and generated conversion reports
+__Previews/
+*.PcbDoc.htm
+
+# This archive duplicates the adjacent FreeRTOS port sources byte for byte
+/CutterBar_Project(application)/Middlewares/Third_Party/FreeRTOS/Source/portable/GCC.zip
+
+# Local temporary files, caches and virtual environments
+*.tmp
+*.bak
+*~
+__pycache__/
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+
+# Local credentials and private keys
+.env
+.env.*
+!.env.example
+.aws/
+.ssh/
+*.key
+*.p12
+*.pfx
