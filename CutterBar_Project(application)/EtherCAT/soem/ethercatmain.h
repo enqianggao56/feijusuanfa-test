@@ -203,6 +203,8 @@ typedef struct ec_slave
    uint8            DCactive;
    /** link to config table */
    uint16           configindex;
+   /** Application supplied and verified SM types, lengths and PDO bit counts. */
+   boolean          fixed_pdo_map;
    /** link to SII config */
    uint16           SIIindex;
    /** 1 = 8 bytes per read, 0 = 4 bytes per read */

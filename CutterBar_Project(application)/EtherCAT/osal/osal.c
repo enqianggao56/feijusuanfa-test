@@ -38,17 +38,30 @@
 #define USECS_PER_TICK  (USECS_PER_SEC / CFG_TICKS_PER_SECOND)
 
 
-int gettimeofday(timeval *tv)
+/* Owned by the SOEM task. Sample at least once per TIM12 wrap. */
+uint64_t osal_monotonic_us(void)
 {
-    volatile uint32_t sec,us;
+    static uint32_t previous_sec;
+    static uint64_t epoch_sec;
+    static uint32_t previous_us;
+    uint32_t sec, usec;
+    do {
+        sec = TIM12->CNT;
+        usec = TIM5->CNT;
+    } while (sec != TIM12->CNT || (sec == previous_sec && usec < previous_us));
+    previous_us = usec;
+    if (sec < previous_sec)
+        epoch_sec += (uint64_t)TIM12->ARR + 1;
+    previous_sec = sec;
+    return (epoch_sec + sec) * 1000000ULL + usec;
+}
 
-    sec = __HAL_TIM_GET_COUNTER(&htim12);
-    us = __HAL_TIM_GET_COUNTER(&htim5);
-    
-    tv->tv_usec = us;
-    tv->tv_sec = sec;
-
-   return 0;
+static int gettimeofday(timeval *tv)
+{
+    uint64_t now = osal_monotonic_us();
+    tv->tv_sec = (uint32_t)(now / 1000000);
+    tv->tv_usec = (uint32_t)(now % 1000000);
+    return 0;
 }
 
 int osal_usleep (uint32 usec)
@@ -71,7 +84,7 @@ ec_timet osal_current_time (void)
    ec_timet return_value;
 
    gettimeofday (&current_time);
-   return_value.sec = current_time.tv_sec;
+   return_value.sec = 946684800U + current_time.tv_sec;
    return_value.usec = current_time.tv_usec;
    return return_value;
 }

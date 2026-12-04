@@ -262,7 +262,7 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
    lp = (*stack->txbuflength)[idx];
 //   rval = bfin_EMAC_send((*stack->txbuf)[idx], lp);
      rval = EthWrPacket((*stack->txbuf)[idx], lp);
-   (*stack->rxbufstat)[idx] = EC_BUF_TX;
+   (*stack->rxbufstat)[idx] = rval == lp ? EC_BUF_TX : EC_BUF_EMPTY;
 
    return rval;
 }
@@ -328,7 +328,7 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
    }
    lp = sizeof(port->tempinbuf);
    // bytesrx = bfin_EMAC_recv((*stack->tempbuf), lp);
-   bytesrx = EthRdPacket((*stack->tempbuf));
+   bytesrx = EthRdPacket((*stack->tempbuf), lp);
    port->tempinbufs = bytesrx;
 
    return (bytesrx > 0);
@@ -388,11 +388,20 @@ int ecx_inframe(ecx_portt *port, int idx, int stacknumber)
          rval = EC_OTHERFRAME;
          ehp =(ec_etherheadert*)(stack->tempbuf);
          /* check if it is an EtherCAT frame */
-         if (ehp->etype == oshw_htons(ETH_P_ECAT))
+         if (port->tempinbufs >= ETH_HEADERSIZE + EC_HEADERSIZE + EC_WKCSIZE &&
+             ehp->etype == oshw_htons(ETH_P_ECAT))
          {
             ecp =(ec_comt*)(&(*stack->tempbuf)[ETH_HEADERSIZE]);
             l = etohs(ecp->elength) & 0x0fff;
             idxf = ecp->index;
+            if (idxf >= EC_MAXBUF || (*stack->rxbufstat)[idxf] != EC_BUF_TX ||
+                ETH_HEADERSIZE + l + EC_WKCSIZE != (*stack->txbuflength)[idxf] ||
+                port->tempinbufs < (*stack->txbuflength)[idxf] ||
+                ecp->command != (*stack->txbuf)[idxf][ETH_HEADERSIZE + EC_CMDOFFSET])
+            {
+               ++eth_rx_errors;
+               return EC_OTHERFRAME;
+            }
             /* found index equals requested index ? */
             if (idxf == idx)
             {
@@ -470,7 +479,8 @@ static int ecx_waitinframe_red(ecx_portt *port, int idx, osal_timert timer)
             wkc2 = ecx_inframe(port, idx, 1);
       }
    /* wait for both frames to arrive or timeout */
-   } while (((wkc <= EC_NOFRAME) || (wkc2 <= EC_NOFRAME)) && (osal_timer_is_expired(&timer) == FALSE));
+   } while (((wkc <= EC_NOFRAME) || (wkc2 <= EC_NOFRAME)) && (osal_timer_is_expired(&timer) == FALSE) &&
+            (!eth_deadline_us || osal_monotonic_us() < eth_deadline_us));
    /* only do redundant functions when in redundant mode */
    if (port->redstate != ECT_RED_NONE)
    {
@@ -571,12 +581,13 @@ int ecx_srconfirm(ecx_portt *port, int idx, int timeout)
       osal_timert read_timer;
 
       /* tx frame on primary and if in redundant mode a dummy on secondary */
-      ecx_outframe_red(port, idx);
+      if (ecx_outframe_red(port, idx) <= 0) return EC_NOFRAME;
       osal_timer_start(&read_timer, MIN(timeout, EC_TIMEOUTRET));
       /* get frame from primary or if in redundant mode possibly from secondary */
       wkc = ecx_waitinframe_red(port, idx, read_timer);
    /* wait for answer with WKC>0 or otherwise retry until timeout */
-   } while ((wkc <= EC_NOFRAME) && (osal_timer_is_expired(&timer) == FALSE));
+   } while ((wkc <= EC_NOFRAME) && (osal_timer_is_expired(&timer) == FALSE) &&
+            (!eth_deadline_us || osal_monotonic_us() < eth_deadline_us));
 
    return wkc;
 }

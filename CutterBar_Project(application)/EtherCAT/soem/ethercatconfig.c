@@ -658,7 +658,7 @@ static int ecx_map_coe_soe(ecx_contextt *context, uint16 slave, int thread_n)
       context->slavelist[slave].PO2SOconfigx(context, slave);
    }
    /* if slave not found in configlist find IO mapping in slave self */
-   if (!context->slavelist[slave].configindex)
+   if (!context->slavelist[slave].configindex && !context->slavelist[slave].fixed_pdo_map)
    {
       Isize = 0;
       Osize = 0;
