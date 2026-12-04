@@ -341,7 +341,7 @@
               <MiscControls></MiscControls>
               <Define>USE_HAL_DRIVER, STM32H743xx, _DEBUG_,STM32H743xx, DATA_IN_D2_SRAM</Define>
               <Undefine></Undefine>
-              <IncludePath>../Core/Inc;../Drivers/CMSIS/Include;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS;../Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F;../Control/Inc;../Application/Inc;../Devices/W25QXX;../Devices/DP83848;../EtherCAT/osal;../EtherCAT/oshw;../EtherCAT/soem;../Datadeal/Inc</IncludePath>
+              <IncludePath>../Core/Inc;../Drivers/CMSIS/Include;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Middlewares/Third_Party/FreeRTOS/Source/include;../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS;../Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F;../Control/Inc;../Application/Inc;../Devices/W25QXX;../Devices/DP83848;../EtherCAT/osal;../EtherCAT/oshw;../EtherCAT/soem;../SpeedLib;../Datadeal/Inc</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -945,16 +945,6 @@
               <FilePath>..\Application\Src\app_ethercat.c</FilePath>
             </File>
             <File>
-              <FileName>app_csp_test.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\Application\Src\app_csp_test.c</FilePath>
-            </File>
-            <File>
-              <FileName>app_csp_test.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>..\Application\Inc\app_csp_test.h</FilePath>
-            </File>
-            <File>
               <FileName>app_process.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Application\Src\app_process.c</FilePath>
@@ -973,6 +963,16 @@
               <FileName>datadeal.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Datadeal\Src\datadeal.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
+          <GroupName>Application/SpeedLib</GroupName>
+          <Files>
+            <File>
+              <FileName>speedplan.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\SpeedLib\speedplan.c</FilePath>
             </File>
           </Files>
         </Group>

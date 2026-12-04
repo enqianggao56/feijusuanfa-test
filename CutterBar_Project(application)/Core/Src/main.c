@@ -125,7 +125,7 @@ int main(void)
   MX_USART6_UART_Init();
   MX_SPI1_Init();
   MX_I2C4_Init();
-  MX_TIM6_Init();
+  MX_ETH_Init();
   MX_TIM1_Init();
   MX_TIM5_Init();
   MX_TIM12_Init();

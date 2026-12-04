@@ -36,8 +36,6 @@ extern "C" {
 extern TIM_HandleTypeDef htim1;
 
 extern TIM_HandleTypeDef htim5;
-extern TIM_HandleTypeDef htim6;
-void MX_TIM6_Init(void);
 
 extern TIM_HandleTypeDef htim12;
 

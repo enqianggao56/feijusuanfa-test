@@ -172,9 +172,7 @@ int ecx_SDOread(ecx_contextt *context, uint16 slave, uint16 index, uint8 subinde
          /* slave response should be CoE, SDO response and the correct index */
          if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
              ((etohs(aSDOp->CANOpen) >> 12) == ECT_COES_SDORES) &&
-              (aSDOp->Index == SDOp->Index) &&
-              (aSDOp->SubIndex == SDOp->SubIndex) &&
-              ((aSDOp->Command & 0xe0) == 0x40))
+              (aSDOp->Index == SDOp->Index))
          {
             if ((aSDOp->Command & 0x02) > 0)
             {
@@ -376,8 +374,7 @@ int ecx_SDOwrite(ecx_contextt *context, uint16 Slave, uint16 Index, uint8 SubInd
             if (((aSDOp->MbxHeader.mbxtype & 0x0f) == ECT_MBXT_COE) &&
                 ((etohs(aSDOp->CANOpen) >> 12) == ECT_COES_SDORES) &&
                  (aSDOp->Index == SDOp->Index) &&
-                 (aSDOp->SubIndex == SDOp->SubIndex) &&
-                 (aSDOp->Command == 0x60))
+                 (aSDOp->SubIndex == SDOp->SubIndex))
             {
                  /* all OK */
             }

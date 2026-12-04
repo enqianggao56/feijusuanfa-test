@@ -73,13 +73,12 @@ LR_IROM1 0x08000000 0x00200000  {    ; load region size_region
     *(.D2_SRAM1_2)
   }
   
-  ; DMA descriptors in the 1KB non-cacheable MPU region
-  RW_IRAM3 0x30040000 0x00000400  {
-    *(.RxDecripSection)
-    *(.TxDecripSection)
-  }
-  RW_SRAM3_DATA 0x30044000 0x00004000 {
+  ; RW data - 32KB SRAM3(0x30040000)
+  RW_IRAM3 0x30040000 0x00008000  {  
+    ;.ANY (+RW +ZI)
     *(.D2_SRAM3)
+	*(.RxDecripSection)
+	*(.TxDecripSection)
   }
   ; RW data - 64KB SRAM4(0x38000000)
   RW_IRAM4 0x38000000 0x00010000  {  

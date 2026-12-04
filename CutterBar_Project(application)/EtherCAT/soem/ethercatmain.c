@@ -1769,7 +1769,7 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                w2 = HI_WORD(LogAdr);
                DCO = 0;
                ecx_setupdatagram(context->port, &(context->port->txbuf[idx]), EC_CMD_LRD, idx, w1, w2, sublength, data);
-               if(first && !context->grouplist[group].Obytes)
+               if(first)
                {
                   /* FPRMW in second datagram */
                   DCO = ecx_adddatagram(context->port, &(context->port->txbuf[idx]), EC_CMD_FRMW, idx, FALSE,
@@ -1778,10 +1778,9 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               if (ecx_outframe_red(context->port, idx) > 0)
-                  ecx_pushindex(context, idx, data, sublength, DCO);
-               else
-                  wkc = 0;
+               ecx_outframe_red(context->port, idx);
+               /* push index and data pointer on stack */
+               ecx_pushindex(context, idx, data, sublength, DCO);
                length -= sublength;
                LogAdr += sublength;
                data += sublength;
@@ -1817,10 +1816,9 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                   first = FALSE;
                }
                /* send frame */
-               if (ecx_outframe_red(context->port, idx) > 0)
-                  ecx_pushindex(context, idx, data, sublength, DCO);
-               else
-                  wkc = 0;
+               ecx_outframe_red(context->port, idx);
+               /* push index and data pointer on stack */
+               ecx_pushindex(context, idx, data, sublength, DCO);
                length -= sublength;
                LogAdr += sublength;
                data += sublength;
@@ -1859,10 +1857,13 @@ static int ecx_main_send_processdata(ecx_contextt *context, uint8 group, boolean
                first = FALSE;
             }
             /* send frame */
-            if (ecx_outframe_red(context->port, idx) > 0)
-               ecx_pushindex(context, idx, (data + iomapinputoffset), sublength, DCO);
-            else
-               wkc = 0;
+            ecx_outframe_red(context->port, idx);
+            /* push index and data pointer on stack.
+             * the iomapinputoffset compensate for where the inputs are stored 
+             * in the IOmap if we use an overlapping IOmap. If a regular IOmap
+             * is used it should always be 0.
+             */
+            ecx_pushindex(context, idx, (data + iomapinputoffset), sublength, DCO);      
             length -= sublength;
             LogAdr += sublength;
             data += sublength;
@@ -1940,7 +1941,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
       idx = idxstack->idx[pos];
       wkc2 = ecx_waitinframe(context->port, idx, timeout);
       /* check if there is input data in frame */
-      if (wkc2 > EC_NOFRAME && (!idxstack->dcoffset[pos] || wkc2 > 0))
+      if (wkc2 > EC_NOFRAME)
       {
          if((rxbuf[idx][EC_CMDOFFSET]==EC_CMD_LRD) || (rxbuf[idx][EC_CMDOFFSET]==EC_CMD_LRW))
          {
@@ -1948,7 +1949,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
             {
                memcpy(idxstack->data[pos], &(rxbuf[idx][EC_HEADERSIZE]), idxstack->length[pos]);
                memcpy(&le_wkc, &(rxbuf[idx][EC_HEADERSIZE + idxstack->length[pos]]), EC_WKCSIZE);
-               wkc += etohs(le_wkc);
+               wkc = etohs(le_wkc);
                memcpy(&le_DCtime, &(rxbuf[idx][idxstack->dcoffset[pos]]), sizeof(le_DCtime));
                *(context->DCtime) = etohll(le_DCtime);
             }
@@ -1966,7 +1967,7 @@ int ecx_receive_processdata_group(ecx_contextt *context, uint8 group, int timeou
             {
                memcpy(&le_wkc, &(rxbuf[idx][EC_HEADERSIZE + idxstack->length[pos]]), EC_WKCSIZE);
                /* output WKC counts 2 times when using LRW, emulate the same for LWR */
-               wkc += etohs(le_wkc) * 2;
+               wkc = etohs(le_wkc) * 2;
                memcpy(&le_DCtime, &(rxbuf[idx][idxstack->dcoffset[pos]]), sizeof(le_DCtime));
                *(context->DCtime) = etohll(le_DCtime);
             }

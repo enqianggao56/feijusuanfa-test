@@ -1,170 +1,368 @@
+
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * File Name          :  
+  * Description        :  
+  *                      
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
 #include "ctrl_eth.h"
 #include "eth.h"
-#include "dp83848.h"
-#include "osal.h"
-#include <stddef.h>
-#include <string.h>
 
-#define BUFFER_SIZE 1536
-#define DMA_POOL __attribute__((section(".D2_SRAM1_2"), aligned(32)))
-#define PHY_STATUS 0x10U
-#define PHY_LINK_100_FULL 5U
+#include "FreeRTOS.h"
 
-typedef struct RxSlot {
-    uint8_t data[BUFFER_SIZE];
-    struct RxSlot *next;
-    uint16_t length;
-    uint8_t owned;
-} __attribute__((aligned(32))) RxSlot;
+/* USER CODE END Includes */
 
-typedef struct {
-    uint8_t data[BUFFER_SIZE];
-    uint8_t owned;
-} __attribute__((aligned(32))) TxSlot;
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN TD */
 
-static DMA_POOL RxSlot rx[ETH_RX_DESC_CNT * 2];
-static DMA_POOL TxSlot tx[ETH_TX_DESC_CNT];
-static uint32_t phy_addr;
-uint64_t eth_deadline_us;
-uint32_t eth_tx_errors, eth_rx_errors;
+/* USER CODE END TD */
 
-void HAL_ETH_RxAllocateCallback(uint8_t **buffer)
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN Define */
+ 
+/* USER CODE END Define */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN Macro */
+
+/* USER CODE END Macro */
+
+/* Private function prototypes -----------------------------------------------*/
+/* USER CODE BEGIN PFP */
+int32_t ETH_PHY_IO_Init(void);
+int32_t ETH_PHY_IO_DeInit (void);
+int32_t ETH_PHY_IO_ReadReg(uint32_t DevAddr, uint32_t RegAddr, uint32_t *pRegVal);
+int32_t ETH_PHY_IO_WriteReg(uint32_t DevAddr, uint32_t RegAddr, uint32_t RegVal);
+int32_t ETH_PHY_IO_GetTick(void);
+
+    
+/* USER CODE END PFP */
+
+/* Private variables ---------------------------------------------------------*/
+/* USER CODE BEGIN PV */
+dp83848_Object_t DP83848;
+
+DP83848_IOCtx_t  DP83848_IOCtx = {
+    ETH_PHY_IO_Init,
+    ETH_PHY_IO_DeInit,
+    ETH_PHY_IO_WriteReg,
+    ETH_PHY_IO_ReadReg,
+    ETH_PHY_IO_GetTick
+};
+
+RxBuffer_t RxBuff[12];
+static uint8_t RxBuffPos = 0;
+
+/* USER CODE END PV */
+
+/* External functions --------------------------------------------------------*/
+/* USER CODE BEGIN ExternalFunctions */
+
+    
+/* USER CODE END ExternalFunctions */
+
+/* USER CODE BEGIN 0 */
+/**
+  * @brief  Initializes the MDIO interface GPIO and clocks.
+  * @param  None
+  * @retval 0 if OK, -1 if ERROR
+  */
+int32_t ETH_PHY_IO_Init(void)
 {
-    *buffer = NULL;
-    for (unsigned i = 0; i < sizeof(rx)/sizeof(rx[0]); ++i) {
-        if (!rx[i].owned) {
-            rx[i].owned = 1;
-            rx[i].next = NULL;
-            SCB_InvalidateDCache_by_Addr((uint32_t *)rx[i].data, BUFFER_SIZE);
-            *buffer = rx[i].data;
-            break;
-        }
-    }
+  /* We assume that MDIO GPIO configuration is already done
+     in the ETH_MspInit() else it should be done here
+  */
+
+  /* Configure the MDIO Clock */
+  HAL_ETH_SetMDIOClockRange(&heth);
+
+  return 0;
 }
 
-/* HAL calls after OWN clears. Keep each fragment leased until ReadData returns. */
-void HAL_ETH_RxLinkCallback(void **start, void **end, uint8_t *buffer, uint16_t len)
+/**
+  * @brief  De-Initializes the MDIO interface .
+  * @param  None
+  * @retval 0 if OK, -1 if ERROR
+  */
+int32_t ETH_PHY_IO_DeInit (void)
 {
-    RxSlot *slot = (RxSlot *)buffer;
-    slot->length = len;
-    if (len <= BUFFER_SIZE)
-        SCB_InvalidateDCache_by_Addr((uint32_t *)buffer, (len + 31U) & ~31U);
-    if (*start)
-        ((RxSlot *)*end)->next = slot;
-    else
-        *start = slot;
-    *end = slot;
+  return 0;
 }
 
-int EthRdPacket(void *frame, int capacity)
+/**
+  * @brief  Read a PHY register through the MDIO interface.
+  * @param  DevAddr: PHY port address
+  * @param  RegAddr: PHY register address
+  * @param  pRegVal: pointer to hold the register value
+  * @retval 0 if OK -1 if Error
+  */
+int32_t ETH_PHY_IO_ReadReg(uint32_t DevAddr, uint32_t RegAddr, uint32_t *pRegVal)
 {
-    void *packet = NULL;
-    if (HAL_ETH_ReadData(&heth, &packet) != HAL_OK || !packet)
-        return 0;
-    int count = 0;
-    int valid = !(heth.RxDescList.pRxLastRxDesc & ETH_DMARXNDESCWBF_ES);
-    for (RxSlot *slot = packet; slot; slot = slot->next) {
-        if (slot->length > BUFFER_SIZE || slot->length > capacity - count)
-            valid = 0;
-        if (valid) {
-            memcpy((uint8_t *)frame + count, slot->data, slot->length);
-            count += slot->length;
-        }
-        slot->owned = 0;
-    }
-    if (!valid)
-        ++eth_rx_errors;
-    return valid ? count : 0;
-}
-
-void HAL_ETH_TxFreeCallback(uint32_t *packet)
-{
-    /* Only ReleaseTxPacket calls this, after DMA clears descriptor OWN. */
-    if (heth.Init.TxDesc[heth.TxDescList.releaseIndex].DESC3 & ETH_DMATXNDESCWBF_ES)
-        ++eth_tx_errors;
-    ((TxSlot *)packet)->owned = 0;
-}
-
-int EthWrPacket(void *frame, int length)
-{
-    HAL_ETH_ReleaseTxPacket(&heth);
-    if (length > 0 && length <= BUFFER_SIZE) {
-        for (unsigned i = 0; i < ETH_TX_DESC_CNT; ++i) {
-            if (tx[i].owned)
-                continue;
-            ETH_BufferTypeDef buffer = {0};
-            ETH_TxPacketConfig config = {0};
-            memcpy(tx[i].data, frame, length);
-            SCB_CleanDCache_by_Addr((uint32_t *)tx[i].data, (length + 31) & ~31);
-            buffer.buffer = tx[i].data;
-            buffer.len = length;
-            config.Attributes = ETH_TX_PACKETS_FEATURES_CRCPAD;
-            config.CRCPadCtrl = ETH_CRC_PAD_INSERT;
-            config.Length = length;
-            config.TxBuffer = &buffer;
-            config.pData = &tx[i];
-            if (eth_deadline_us && osal_monotonic_us() >= eth_deadline_us)
-                break;
-            tx[i].owned = 1;
-            if (HAL_ETH_Transmit_IT(&heth, &config) == HAL_OK)
-                return length;
-            tx[i].owned = 0;
-            break;
-        }
-    }
-    ++eth_tx_errors;
+  if(HAL_ETH_ReadPHYRegister(&heth, DevAddr, RegAddr, pRegVal) != HAL_OK)
+  {
     return -1;
+  }
+
+  return 0;
 }
 
-static void start_status_read(void)
+/**
+  * @brief  Write a value to a PHY register through the MDIO interface.
+  * @param  DevAddr: PHY port address
+  * @param  RegAddr: PHY register address
+  * @param  RegVal: Value to be written
+  * @retval 0 if OK -1 if Error
+  */
+int32_t ETH_PHY_IO_WriteReg(uint32_t DevAddr, uint32_t RegAddr, uint32_t RegVal)
 {
-    uint32_t command = ETH->MACMDIOAR & ETH_MACMDIOAR_CR;
-    ETH->MACMDIOAR = command | (phy_addr << 21) | (PHY_STATUS << 16) |
-                     ETH_MACMDIOAR_MOC_RD | ETH_MACMDIOAR_MB;
+  if(HAL_ETH_WritePHYRegister(&heth, DevAddr, RegAddr, RegVal) != HAL_OK)
+  {
+    return -1;
+  }
+
+  return 0;
 }
 
-int eth_link_sample(void)
+/**
+  * @brief  Get the time in millisecons used for internal PHY driver process.
+  * @retval Time value
+  */
+int32_t ETH_PHY_IO_GetTick(void)
 {
-    /* Consume the preceding cycle's PHY status, launch the next read. */
-    if (ETH->MACMDIOAR & ETH_MACMDIOAR_MB)
-        return 0;
-    uint32_t status = ETH->MACMDIODR;
-    start_status_read();
-    return (status & 7U) == PHY_LINK_100_FULL;
+  return HAL_GetTick();
 }
 
-int EtherCat_Initial(void)
+/* USER CODE END 0 */
+
+/* USER CODE BEGIN 1 */
+/**
+ * @brief:  
+ * @param:  
+ * @retval: 
+ * @note:   
+**/
+void HAL_ETH_RxAllocateCallback(uint8_t **buff)
 {
-    ETH_MACConfigTypeDef mac;
-    uint32_t id1, id2, status;
-    MX_ETH_Init();
-    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_RESET);
-    HAL_Delay(50);
-    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_SET);
-    HAL_Delay(50);
-    HAL_ETH_SetMDIOClockRange(&heth);
-    for (phy_addr = 0; phy_addr < 32; ++phy_addr) {
-        if (HAL_ETH_ReadPHYRegister(&heth, phy_addr, DP83848_PHYI1R, &id1) == HAL_OK &&
-            HAL_ETH_ReadPHYRegister(&heth, phy_addr, DP83848_PHYI2R, &id2) == HAL_OK &&
-            id1 == 0x2000 && (id2 & 0xfff0U) == 0x5c90)
-            break;
+    uint32_t offset = 0;
+    
+    /* USER CODE BEGIN HAL ETH RxAllocateCallback */
+    struct pbuffer *p = &RxBuff[RxBuffPos++].pbuffer;
+    if (p)
+    {
+        offset =  offsetof(RxBuffer_t, buff);
+        /* Get the buff from the struct pbuf address. */
+        *buff = (uint8_t *)p + offset;
+        memset(*buff,0,1536);
+        RxBuffPos = RxBuffPos%12;
     }
-    if (phy_addr == 32)
-        return 0;
-    uint32_t start = HAL_GetTick();
-    do {
-        if (HAL_ETH_ReadPHYRegister(&heth, phy_addr, PHY_STATUS, &status) != HAL_OK)
-            return 0;
-        if ((status & 7U) == PHY_LINK_100_FULL)
-            break;
-        HAL_Delay(10);
-    } while (HAL_GetTick() - start < 5000);
-    if ((status & 7U) != PHY_LINK_100_FULL || HAL_ETH_GetMACConfig(&heth, &mac) != HAL_OK)
-        return 0;
-    mac.DuplexMode = ETH_FULLDUPLEX_MODE;
-    mac.Speed = ETH_SPEED_100M;
-    if (HAL_ETH_SetMACConfig(&heth, &mac) != HAL_OK || HAL_ETH_Start(&heth) != HAL_OK)
-        return 0;
-    start_status_read();
-    return 1;
+    else
+    {
+        *buff = NULL;
+    }
+    /* USER CODE END HAL ETH RxAllocateCallback */
 }
+
+void HAL_ETH_RxLinkCallback(void **pStart, void **pEnd, uint8_t *buff, uint16_t Length)
+{
+    uint32_t offset = 0;
+    
+    /* USER CODE BEGIN HAL ETH RxLinkCallback */
+
+    struct pbuffer **ppStart = (struct pbuffer **)pStart;
+    struct pbuffer **ppEnd = (struct pbuffer **)pEnd;
+    struct pbuffer *p = NULL;
+
+    /* Get the struct pbuf from the buff address. */
+    offset = offsetof(RxBuffer_t, buff);
+    p = (struct pbuffer *)(buff - offset);
+    p->next = NULL;
+    p->total_len = 0;
+    p->len = Length;
+
+    /* Chain the buffer. */
+    if (!*ppStart)
+    {
+        /* The first buffer of the packet. */
+        *ppStart = p;
+    }
+    else
+    {
+        /* Chain the buffer to the end of the packet. */
+        (*ppEnd)->next = p;
+    }
+    *ppEnd  = p;
+
+    /* Update the total length of all the buffers of the chain. Each pbuf in the chain should have its tot_len
+    * set to its own length, plus the length of all the following pbufs in the chain. */
+    for (p = *ppStart; p != NULL; p = p->next)
+    {
+        p->total_len += Length;
+    }
+
+    /* Invalidate data cache because Rx DMA's writing to physical memory makes it stale. */
+    SCB_InvalidateDCache_by_Addr((uint32_t *)buff, Length);
+
+    /* USER CODE END HAL ETH RxLinkCallback */
+}
+
+/* USER CODE END 1 */
+
+/* USER CODE BEGIN 2 */
+/**
+  * @brief In this function, the hardware should be initialized.
+  * Called from ethernetif_init().
+  *
+  * @param netif the already initialized lwip network interface structure
+  *        for this ethernetif
+  */
+void BSP_ETH_Init(void)
+{
+    uint32_t duplex, speed = 0;
+    int32_t PHYLinkState = 0;
+    ETH_MACConfigTypeDef MACConf = {0};
+      
+    MX_ETH_Init();
+    
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port,ETH_NRST_Pin,GPIO_PIN_RESET);
+    HAL_Delay(50);
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port,ETH_NRST_Pin,GPIO_PIN_SET);
+    HAL_Delay(50);
+
+    /* Initialize the RX POOL */
+
+    /* Set PHY IO functions */
+    DP83848_RegisterBusIO(&DP83848, &DP83848_IOCtx);
+
+    /* Initialize the DP83848 ETH PHY */
+    DP83848_Init(&DP83848);
+//    HAL_Delay(5000);
+    
+    PHYLinkState = DP83848_GetLinkState(&DP83848);
+
+    switch (PHYLinkState)
+    {
+        case DP83848_STATUS_100MBITS_FULLDUPLEX:
+            duplex = ETH_FULLDUPLEX_MODE;
+            speed = ETH_SPEED_100M;
+        break;
+        case DP83848_STATUS_100MBITS_HALFDUPLEX:
+            duplex = ETH_HALFDUPLEX_MODE;
+            speed = ETH_SPEED_100M;
+        break;
+        case DP83848_STATUS_10MBITS_FULLDUPLEX:
+            duplex = ETH_FULLDUPLEX_MODE;
+            speed = ETH_SPEED_10M;
+        break;
+        case DP83848_STATUS_10MBITS_HALFDUPLEX:
+            duplex = ETH_HALFDUPLEX_MODE;
+            speed = ETH_SPEED_10M;
+        break;
+        default:
+            duplex = ETH_FULLDUPLEX_MODE;
+            speed = ETH_SPEED_100M;
+        break;
+    }
+
+    /* Get MAC Config MAC */
+    HAL_ETH_GetMACConfig(&heth, &MACConf);
+    MACConf.DuplexMode = duplex;
+    MACConf.Speed = speed;
+    HAL_ETH_SetMACConfig(&heth, &MACConf);
+
+    HAL_ETH_Start(&heth);
+}
+
+/* USER CODE END 2 */
+
+/* USER CODE BEGIN 3 */
+
+/**
+ * @brief:  
+ * @param:  
+ * @retval: 
+ * @note:   
+**/
+void EtherCat_Initial(void)
+{
+    BSP_ETH_Init();
+}
+
+
+/* USER CODE END 0 */
+
+/* USER CODE BEGIN 1 */
+/**
+ * @brief:  
+ * @param:  
+ * @retval: 
+ * @note:   
+**/
+int EthWrPacket(void* pBuff, int Len)
+{
+    HAL_StatusTypeDef HalStatus;    
+    ETH_BufferTypeDef Txbuffer;
+    ETH_TxPacketConfig TxConfig;
+
+    memset(&Txbuffer, 0 , sizeof(ETH_BufferTypeDef));
+    memset(&TxConfig, 0 , sizeof(ETH_TxPacketConfig));  
+    
+    Txbuffer.buffer = pvPortMalloc(1536);
+    Txbuffer.len = Len;
+    memcpy(Txbuffer.buffer,pBuff,Txbuffer.len);
+    Txbuffer.next = NULL;
+    
+    /* Clean and Invalidate data cache */
+    SCB_CleanInvalidateDCache();  
+    
+    TxConfig.Attributes = ETH_TX_PACKETS_FEATURES_CSUM | ETH_TX_PACKETS_FEATURES_CRCPAD;
+    TxConfig.ChecksumCtrl = ETH_CHECKSUM_IPHDR_PAYLOAD_INSERT_PHDR_CALC;
+    TxConfig.CRCPadCtrl = ETH_CRC_PAD_INSERT;
+
+    TxConfig.Length = Len;
+    TxConfig.TxBuffer = &Txbuffer;
+
+    HalStatus = HAL_ETH_Transmit(&heth, &TxConfig, 10000);
+    if (HalStatus == HAL_OK) 
+    {
+        HAL_ETH_ReleaseTxPacket(&heth);
+    } 
+    vPortFree(Txbuffer.buffer);
+    
+    return Len;
+    
+} 
+/**
+ * @brief:  
+ * @param:  
+ * @retval: 
+ * @note:   
+**/
+int EthRdPacket(void* pBuff)
+{
+    HAL_StatusTypeDef HalStatus;   
+    struct pbuffer *p = NULL;
+    void *buffer = NULL;
+    
+    HalStatus = HAL_ETH_ReadData(&heth, (void**)&p);
+    if (HalStatus == HAL_OK) 
+    {
+        if (p != NULL)
+        {
+            buffer = (uint8_t *)p + offsetof(RxBuffer_t, buff);
+            memcpy(pBuff,buffer,p->len);
+            
+            return p->len;
+        }
+    }
+    return 0; 
+}  
+
+/* USER CODE END 3 */
+
+/************************ (C) COPYRIGHT  *****END OF FILE****/

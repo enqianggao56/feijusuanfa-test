@@ -22,7 +22,6 @@
 #include "stm32h7xx_it.h"
 #include "FreeRTOS.h"
 #include "task.h"
-#include "app_ethercat.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 /* USER CODE END Includes */
@@ -58,6 +57,7 @@
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
+extern ETH_HandleTypeDef heth;
 extern DMA_HandleTypeDef hdma_usart1_rx;
 extern DMA_HandleTypeDef hdma_usart1_tx;
 extern DMA_HandleTypeDef hdma_usart3_rx;
@@ -287,18 +287,17 @@ void EXTI15_10_IRQHandler(void)
 }
 
 /**
-  * @brief Release the EtherCAT task on the TIM6 update interrupt.
+  * @brief This function handles Ethernet global interrupt.
   */
-void TIM6_DAC_IRQHandler(void)
+void ETH_IRQHandler(void)
 {
-  BaseType_t wake = pdFALSE;
-  if (TIM6->SR & TIM_SR_UIF)
-  {
-    TIM6->SR = ~TIM_SR_UIF;
-    ++csp_release_seq;
-    vTaskNotifyGiveFromISR(Ethercat_Process_Handler, &wake);
-    portYIELD_FROM_ISR(wake);
-  }
+  /* USER CODE BEGIN ETH_IRQn 0 */
+
+  /* USER CODE END ETH_IRQn 0 */
+  HAL_ETH_IRQHandler(&heth);
+  /* USER CODE BEGIN ETH_IRQn 1 */
+
+  /* USER CODE END ETH_IRQn 1 */
 }
 
 /* USER CODE BEGIN 1 */
