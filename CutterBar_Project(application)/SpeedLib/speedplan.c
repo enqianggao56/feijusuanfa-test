@@ -66,12 +66,13 @@ static bool init_stop_move_params(struct SPMoveParams *stop, float S, float v_ma
 	stop->T[0] = 2 * stop->S / stop->v_max + stop->v_max / stop->a_max;
 	stop->T[1] = -2 * stop->S / stop->v_max - 2 * stop->v_max / stop->a_max;
 	stop->T[2] = stop->T[0];
+	stop->time = stop->T[0] + stop->T[1] + stop->T[2];
 	stop->J = stop->a_max / stop->T[0];
 
 	return true;
 }
 
-void sp_init_params(struct SPParams *params)
+void sp_init_params(const struct SPParams *params)
 {
 	memcpy(&g_sprt.params, params, sizeof(struct SPParams));
 	memset(&g_sprt.trace, 0, sizeof(struct SPMoveParams));
@@ -81,6 +82,22 @@ void sp_init_params(struct SPParams *params)
 	g_sprt.status = SPStatusIdle;
 	g_sprt.period_count = 0;
 	g_sprt.cur_pos = 0;
+}
+
+/*********************************************************
+Name:    sp_sync_position
+Funtion: 停止旧轨迹并同步规划器位置
+Input:   position 实际位置
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void sp_sync_position(float position)
+{
+    g_sprt.status = SPStatusIdle;
+    g_sprt.period_count = 0;
+    g_sprt.cur_pos = position;
 }
 
 bool sp_set_command(enum SPCommand command)
@@ -266,7 +283,6 @@ struct SPOutput sp_handle(struct SPInput *input)
 			g_sprt.status = SPStatusIdle;
 			break;
 		}
-		unsigned long count = g_sprt.trace.time / g_sprt.params.period;
 		// if (count < 100) {
 		// 	output.error = SPErrorControlPeriod;
 		// 	g_sprt.status = SPStatusIdle;
@@ -280,8 +296,7 @@ struct SPOutput sp_handle(struct SPInput *input)
 			break;
 		}
 		output.Cutter.expected_pos = S_func(g_sprt.trace.v_0, g_sprt.trace.J, g_sprt.trace.T, g_sprt.params.period);
-		if (g_sprt.cur_pos > 0)
-			output.Cutter.expected_pos += g_sprt.cur_pos;
+		output.Cutter.expected_pos += g_sprt.cur_pos;
 		if (output.Cutter.expected_pos >= g_sprt.params.platform.distance) {
 			output.error = SPErrorDistanceOutOfRange;
 			g_sprt.status = SPStatusIdle;
@@ -295,6 +310,8 @@ struct SPOutput sp_handle(struct SPInput *input)
 		float t = g_sprt.period_count * g_sprt.params.period;
 		if (t >= g_sprt.trace.time) {
 			g_sprt.cur_pos += g_sprt.trace.S;
+			output.Cutter.expected_pos = g_sprt.cur_pos;
+			output.Cutter.expected_vel = g_sprt.trace.v_max;
 			g_sprt.status = SPStatusTracingAdjust;
 			break;
 		}
@@ -304,9 +321,8 @@ struct SPOutput sp_handle(struct SPInput *input)
 			g_sprt.status = SPStatusEmergencyStop;
 			break;
 		}
-		output.Cutter.expected_pos = S_func(g_sprt.trace.v_0, g_sprt.trace.J, g_sprt.trace.T, g_sprt.params.period);
-		if (g_sprt.cur_pos > 0)
-			output.Cutter.expected_pos += g_sprt.cur_pos;
+		output.Cutter.expected_pos = S_func(g_sprt.trace.v_0, g_sprt.trace.J, g_sprt.trace.T, t);
+		output.Cutter.expected_pos += g_sprt.cur_pos;
 		if (output.Cutter.expected_pos >= g_sprt.params.platform.distance) {
 			output.error = SPErrorDistanceOutOfRange;
 			g_sprt.status = SPStatusIdle;
@@ -381,7 +397,7 @@ struct SPOutput sp_handle(struct SPInput *input)
 			g_sprt.status = SPStatusEmergencyStop;
 			break;
 		}
-		output.Cutter.expected_pos = S_func(g_sprt.trace.v_0, g_sprt.trace.J, g_sprt.trace.T, g_sprt.params.period);
+		output.Cutter.expected_pos = S_func(g_sprt.stop.v_0, g_sprt.stop.J, g_sprt.stop.T, g_sprt.params.period);
 		output.Cutter.expected_pos += g_sprt.cur_pos;
 		if (output.Cutter.expected_pos >= g_sprt.params.platform.distance) {
 			output.error = SPErrorDistanceOutOfRange;
@@ -396,6 +412,7 @@ struct SPOutput sp_handle(struct SPInput *input)
 		float t = g_sprt.period_count * g_sprt.params.period;
 		if (t >= g_sprt.stop.time) {
 			g_sprt.cur_pos += g_sprt.stop.S;
+			output.Cutter.expected_pos = g_sprt.cur_pos;
 			g_sprt.status = SPStatusStopingAdjust;
 			break;
 		}
@@ -448,7 +465,7 @@ struct SPOutput sp_handle(struct SPInput *input)
 			g_sprt.status = SPStatusIdle;
 			break;
 		}
-		float T_back = (g_sprt.params.workpiece.length - g_sprt.trace.S - input->pipe_vel) / g_sprt.params.platform.vel_workpiece - g_sprt.params.Cutter.zero_remain;
+		float T_back = (g_sprt.params.workpiece.length - g_sprt.trace.S - input->pipe_len) / g_sprt.params.platform.vel_workpiece - g_sprt.params.Cutter.zero_remain;
 		if (T_back <= 0) {
 			output.error = SPErrorBackTimeInvalid;
 			g_sprt.status = SPStatusIdle;
@@ -522,13 +539,13 @@ struct SPOutput sp_handle(struct SPInput *input)
 				break;
 			}
 		} else if (t <= (g_sprt.backstart.time + g_sprt.T_b4 + g_sprt.backstop.time)) {
-			output.Cutter.expected_vel = -v_func(g_sprt.backstop.v_0, g_sprt.backstop.J, g_sprt.backstop.T, t);
+			output.Cutter.expected_vel = -v_func(g_sprt.backstop.v_0, g_sprt.backstop.J, g_sprt.backstop.T, t - g_sprt.backstart.time - g_sprt.T_b4);
 			if (fabs(output.Cutter.expected_vel) > g_sprt.params.Speed.vel_max) {
 				output.error = SPErrorVelOutOfRange;
 				g_sprt.status = SPStatusEmergencyStop;
 				break;
 			}
-			output.Cutter.expected_pos = -S_func(g_sprt.backstop.v_0, g_sprt.backstop.J, g_sprt.backstop.T, t);
+			output.Cutter.expected_pos = -S_func(g_sprt.backstop.v_0, g_sprt.backstop.J, g_sprt.backstop.T, t - g_sprt.backstart.time - g_sprt.T_b4);
 			output.Cutter.expected_pos += (g_sprt.cur_pos - g_sprt.backstart.S - g_sprt.T_b4 * g_sprt.backstart.v_max);
 			if (output.Cutter.expected_pos < 0) {
 				output.error = SPErrorDistanceOutOfRange;
@@ -545,7 +562,7 @@ struct SPOutput sp_handle(struct SPInput *input)
 				break;
 			}
 			g_sprt.period_count = 0;
-			g_sprt.status = SPStatusStopComplete;
+			g_sprt.status = SPStatusBackComplete;
 		}
 		break;
 	case SPStatusBackComplete: {

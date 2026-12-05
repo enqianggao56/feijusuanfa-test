@@ -62,6 +62,7 @@ extern TaskHandle_t Speed_Encoder_Handler;
 
 /* Exported functions prototypes ---------------------------------------------*/
 /* USER CODE BEGIN EFP */
+int encoder_read_feedback(float *length, float *velocity);
 void speed_encoder_process(void *pvParameters);
 
 /* USER CODE END EFP */

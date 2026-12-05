@@ -24,6 +24,12 @@
 #include "task.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "ctrl_tim.h"
+#include "app_ethercat.h"
+
+#if ETHERCAT_TIM_IRQ_PRIORITY < configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+#error TIM2 priority cannot call FreeRTOS FromISR APIs
+#endif
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -301,5 +307,27 @@ void ETH_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+/*********************************************************
+Name:    TIM2_IRQHandler
+Funtion: 通知 EtherCAT 周期任务
+Input:   无
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void TIM2_IRQHandler(void)
+{
+    BaseType_t higher_priority_task_woken = pdFALSE;
+
+    if ((TIM2->SR & TIM_SR_UIF) != 0U)
+    {
+        TIM2->SR = (uint32_t)~TIM_SR_UIF;
+        gEthercatTimerSequence++;
+        vTaskNotifyGiveFromISR(Ethercat_Process_Handler, &higher_priority_task_woken);
+        portYIELD_FROM_ISR(higher_priority_task_woken);
+    }
+}
+
 
 /* USER CODE END 1 */

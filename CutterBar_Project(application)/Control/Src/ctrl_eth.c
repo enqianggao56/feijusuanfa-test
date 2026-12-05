@@ -15,6 +15,7 @@
 #include "eth.h"
 
 #include "FreeRTOS.h"
+#include "task.h"
 
 /* USER CODE END Includes */
 
@@ -58,6 +59,12 @@ DP83848_IOCtx_t  DP83848_IOCtx = {
 
 RxBuffer_t RxBuff[12];
 static uint8_t RxBuffPos = 0;
+__ALIGNED(32) static uint8_t tx_buf[1536] __attribute__((section(".D2_SRAM1_2")));
+static struct
+{
+    // 发送任务在短临界区内独占缓冲；网口重新初始化时复位。
+    uint8_t busy;
+} sEthTx;
 
 /* USER CODE END PV */
 
@@ -275,7 +282,10 @@ void BSP_ETH_Init(void)
     MACConf.Speed = speed;
     HAL_ETH_SetMACConfig(&heth, &MACConf);
 
-    HAL_ETH_Start(&heth);
+    if (HAL_ETH_Start(&heth) == HAL_OK)
+    {
+        sEthTx.busy = 0U;
+    }
 }
 
 /* USER CODE END 2 */
@@ -303,40 +313,65 @@ void EtherCat_Initial(void)
  * @retval: 
  * @note:   
 **/
-int EthWrPacket(void* pBuff, int Len)
+/*********************************************************
+Name:    EthWrPacket
+Funtion: 提交 EtherCAT 帧并保留缓冲至 DMA 完成
+Input:   pBuff 帧数据，Len 帧长度
+Output:  发送字节数或 -1
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+int EthWrPacket(void *pBuff, int Len)
 {
-    HAL_StatusTypeDef HalStatus;    
-    ETH_BufferTypeDef Txbuffer;
-    ETH_TxPacketConfig TxConfig;
+    ETH_BufferTypeDef buffer = {0};
+    ETH_TxPacketConfig config = {0};
+    ETH_DMADescTypeDef *desc;
+    uint32_t index;
+    HAL_StatusTypeDef status;
 
-    memset(&Txbuffer, 0 , sizeof(ETH_BufferTypeDef));
-    memset(&TxConfig, 0 , sizeof(ETH_TxPacketConfig));  
-    
-    Txbuffer.buffer = pvPortMalloc(1536);
-    Txbuffer.len = Len;
-    memcpy(Txbuffer.buffer,pBuff,Txbuffer.len);
-    Txbuffer.next = NULL;
-    
-    /* Clean and Invalidate data cache */
-    SCB_CleanInvalidateDCache();  
-    
-    TxConfig.Attributes = ETH_TX_PACKETS_FEATURES_CSUM | ETH_TX_PACKETS_FEATURES_CRCPAD;
-    TxConfig.ChecksumCtrl = ETH_CHECKSUM_IPHDR_PAYLOAD_INSERT_PHDR_CALC;
-    TxConfig.CRCPadCtrl = ETH_CRC_PAD_INSERT;
-
-    TxConfig.Length = Len;
-    TxConfig.TxBuffer = &Txbuffer;
-
-    HalStatus = HAL_ETH_Transmit(&heth, &TxConfig, 10000);
-    if (HalStatus == HAL_OK) 
+    if ((pBuff == NULL) || (Len <= 0) || ((uint32_t)Len > sizeof(tx_buf)))
     {
-        HAL_ETH_ReleaseTxPacket(&heth);
-    } 
-    vPortFree(Txbuffer.buffer);
-    
+        return -1;
+    }
+
+    taskENTER_CRITICAL();
+    if (sEthTx.busy != 0U)
+    {
+        taskEXIT_CRITICAL();
+        return -1;
+    }
+    sEthTx.busy = 1U;
+    taskEXIT_CRITICAL();
+
+    memcpy(tx_buf, pBuff, (size_t)Len);
+    SCB_CleanDCache_by_Addr((uint32_t *)tx_buf, Len);
+    buffer.buffer = tx_buf;
+    buffer.len = (uint32_t)Len;
+    config.Attributes = ETH_TX_PACKETS_FEATURES_CRCPAD;
+    config.CRCPadCtrl = ETH_CRC_PAD_INSERT;
+    config.Length = buffer.len;
+    config.TxBuffer = &buffer;
+
+    // 单段帧只用当前描述符；HAL 启动 DMA 后会推进环索引。
+    index = heth.TxDescList.CurTxDesc;
+    desc = (ETH_DMADescTypeDef *)heth.TxDescList.TxDesc[index];
+    status = HAL_ETH_Transmit(&heth, &config, 1U);
+    if ((status != HAL_OK) && (index != heth.TxDescList.CurTxDesc))
+    {
+        // DMA 已启动，超时或总线错误后仅允许网口重新初始化时解锁。
+        return -1;
+    }
+    if ((status != HAL_OK) || ((desc->DESC3 & ETH_DMATXNDESCWBF_ES) != 0U))
+    {
+        Len = -1;
+    }
+    taskENTER_CRITICAL();
+    sEthTx.busy = 0U;
+    taskEXIT_CRITICAL();
     return Len;
-    
-} 
+}
+
 /**
  * @brief:  
  * @param:  

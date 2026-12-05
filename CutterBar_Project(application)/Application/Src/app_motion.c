@@ -19,6 +19,9 @@
 
 #include "datasave.h"
 #include "speedplan.h"
+#include "app_encoder.h"
+#include <math.h>
+#include <limits.h>
 #include "ctrl_gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -28,14 +31,25 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define EXECUTE_PERIOD 10
+#define MOTION_CSP_PERIOD_S 0.001f
+#ifndef MOTION_CSP_POSITION_UNITS_PER_MM
+#define MOTION_CSP_POSITION_UNITS_PER_MM 10.0f
+#endif
+#ifndef MOTION_CSP_VELOCITY_UNITS_PER_MM_S
+#define MOTION_CSP_VELOCITY_UNITS_PER_MM_S 10.0f
+#endif
 
 #define SYSTEM_TIMEOUT_ID 100
 #define SYSTEM_TIMEOUT_PERIOD 1000
+#define MOTION_START_TIMEOUT_MS 60000U
 
 #define MOVING_EXECUTE_ID 101
 #define MOVING_EXECUTE_PERIOD 10
 
+#define MOTION_ZERO_POS_TOLERANCE 2 // 驱动器位置单位
+#define MOTION_LIMIT_ZERO_BIT  1U
+#define MOTION_LIMIT_END_BIT   2U
+#define MOTION_LIMIT_VALID_BIT 4U
 #define MM_CONVERT_INC(mm) mm*10 //由于设置电子齿轮比时，指令单位是按照0.1mm设定的，所以1个指令单位就等于0.1mm,
 
 /* USER CODE END PD */
@@ -62,13 +76,36 @@ QueueHandle_t QueueMovingCtrl;
 SemaphoreHandle_t SemaMovingExecute;
 SemaphoreHandle_t SemaTimeout;
 
-CutterInputParams cutterinput = {NULL};
+CutterInputParams cutterinput = {0};
 MotionSystemParams MotionSystem;
 
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
+static struct
+{
+    // 非实时任务发布参数、启动及停止版本，PDO 读取。
+    struct SPParams csp_params[2];
+    volatile uint32_t param_version;
+    volatile uint32_t params_ready;
+    volatile uint32_t start_version;
+    volatile uint32_t stop_version;
+    // 请求方置位，非实时运动任务读取并清除。
+    volatile uint32_t stop_requested;
+    // 非实时任务发布限位和切割完成信息，PDO 读取。
+    volatile uint32_t limit_feedback;
+    volatile uint32_t cut_complete_version;
+    // PDO 独占已消费版本、进给原点及运行状态。
+    uint32_t applied_cut_complete;
+    float feed_origin;
+    uint8_t feed_origin_valid;
+    uint32_t applied_params;
+    uint32_t applied_start;
+    uint32_t applied_stop;
+    uint8_t active;
+} sMotionCtx;
+
 
 
 /* USER CODE END PV */
@@ -91,11 +128,11 @@ MotionSystemParams MotionSystem;
  **/
 int motion_params_initial(pCutterInputParams_t *input)
 {
-    input->cutterhead_position = &outputs[SLAVES_ONE]->TargetPostion;
-    input->cutterhead_velocity = &outputs[SLAVES_ONE]->TargetVelocity;
+    input->cutterhead_position = &cutterinput.cutterhead_position;
+    input->cutterhead_velocity = &cutterinput.cutterhead_velocity;
 
-    input->workpiece_length = &speedEncoder.actual_speed;
-    input->workpiece_velocity = &speedEncoder.actual_length;
+    input->workpiece_length = &speedEncoder.actual_length;
+    input->workpiece_velocity = &speedEncoder.actual_speed;
 
     input->end_detected = &cutterbed.end_detected;
     input->zero_detected = &cutterbed.zero_detected;
@@ -111,6 +148,12 @@ int motion_params_initial(pCutterInputParams_t *input)
  **/
 int motion_params_get(pCutterInputParams_t *input, CutterInputParams *data)
 {
+    if (inputs[SLAVES_ONE] == NULL)
+    {
+        return -1;
+    }
+    cutterinput.cutterhead_position = (int)gServoRunning[SLAVES_ONE].gActualPosition;
+    cutterinput.cutterhead_velocity = (int)gServoRunning[SLAVES_ONE].gActualVelocity;
     data->cutterhead_position = *input->cutterhead_position;
     data->cutterhead_velocity =  *input->cutterhead_velocity;
 
@@ -131,15 +174,20 @@ int motion_params_get(pCutterInputParams_t *input, CutterInputParams *data)
  **/
 int cutter_params_initial(void)
 {
-    struct SPParams *params;
+    uint32_t version = sMotionCtx.param_version + 1U;
+    struct SPParams *params = &sMotionCtx.csp_params[version & 1U];
 
-    params = pvPortMalloc(sizeof(struct SPParams));
-    memset(params,0,sizeof(struct SPParams));
+    memset(params, 0, sizeof(*params));
     
-    read_para_data(WorkpieceOrigin_Addr, &workpiece_init, sizeof(WorkpieceOriginParams));
-    read_para_data(CutterHeadOrigin_Addr, &cutterhead_init, sizeof(CutterHeadOriginParams));
-    read_para_data(CutterBedOrigin_Addr, &cutterbed_init, sizeof(CutterBedOriginParams));
+    if (!read_para_data(WorkpieceOrigin_Addr, &workpiece_init, sizeof(workpiece_init)) ||
+        !read_para_data(CutterHeadOrigin_Addr, &cutterhead_init, sizeof(cutterhead_init)) ||
+        !read_para_data(CutterBedOrigin_Addr, &cutterbed_init, sizeof(cutterbed_init)) ||
+        !read_para_data(CutterLockParams_Addr, &cutterlock, sizeof(cutterlock)))
+    {
+        return false;
+    }
 
+    params->workpiece.length = workpiece_init.length;
     params->platform.distance = cutterbed_init.length;
     params->platform.vel_workpiece = cutterbed_init.speed;
     params->Speed.vel_min = cutterhead_init.limit.speed.mix; // 锯车最小速度
@@ -153,10 +201,22 @@ int cutter_params_initial(void)
     params->Cutter.T_hold = cutterlock.holdTime;             // 预估的切割时间（夹紧+切割+松夹）
     params->Cutter.T_loose = cutterlock.looseTime;           // 预估的切割时间（夹紧+切割+松夹）
 
-    params->period = EXECUTE_PERIOD; // 执行周期
+    params->period = MOTION_CSP_PERIOD_S;
+    if (!(isfinite(params->platform.distance) && params->platform.distance > 0.0f &&
+          isfinite(params->platform.vel_workpiece) && params->platform.vel_workpiece > 0.0f &&
+          params->workpiece.length > 0 && isfinite(params->Speed.vel_max) &&
+          params->Speed.vel_max >= params->platform.vel_workpiece &&
+          isfinite(params->Speed.acc_min) && isfinite(params->Speed.acc_max) &&
+          params->Speed.acc_max > params->Speed.acc_min && params->Speed.acc_min >= 0.0f &&
+          params->Cutter.T_cutter >= 0.0f && params->Cutter.T_hold >= 0.0f && params->Cutter.T_loose >= 0.0f))
+    {
+        return false;
+    }
 
-    sp_init_params(params);
-    vPortFree(params);
+    // 单核单生产者先填备用槽，再发布版本；高优先级 PDO 每周期最多采纳一次。
+    __DMB();
+    sMotionCtx.param_version = version;
+    sMotionCtx.params_ready = 1U;
     return true;
 }
 
@@ -169,53 +229,150 @@ int cutter_params_initial(void)
  **/
 int cutter_params_update(struct SPInput *input)
 {
-    if(input == NULL)
+    if ((input == NULL) || (inputs[SLAVES_ONE] == NULL))
+    {
         return false;
-    
-    memset(input, 0, sizeof(struct SPInput));
-    
-    // 工件参数
-    workpiece.velocity = speedEncoder.actual_speed;
-    workpiece.single_len = speedEncoder.actual_length;
+    }
 
-    // 切割头参数
-    cutterhead.position = outputs[SLAVES_ONE]->TargetPostion;
-    cutterhead.velocity = outputs[SLAVES_ONE]->TargetVelocity;
-    
-    input->Cutter.cur_pos = cutterhead.position;
-    input->Cutter.cur_vel = cutterhead.velocity;
-
-    input->pipe_len = workpiece.single_len;
-    input->pipe_vel = workpiece.velocity;
-
+    memset(input, 0, sizeof(*input));
+    input->Cutter.cur_pos = gServoRunning[SLAVES_ONE].gActualPosition / MOTION_CSP_POSITION_UNITS_PER_MM;
+    input->Cutter.cur_vel = gServoRunning[SLAVES_ONE].gActualVelocity / MOTION_CSP_VELOCITY_UNITS_PER_MM_S;
+    input->pipe_len = speedEncoder.actual_length;
+    input->pipe_vel = speedEncoder.actual_speed;
     input->end_sensor_detected = cutterbed.end_detected;
     input->zero_sensor_detected = cutterbed.zero_detected;
-
     return true;
 }
 
-/**
- * @brief:
- * @param:
- * @retval:
- * @note:
- **/
-int cutter_params_calculate(void *d_in, void *d_out)
+/*********************************************************
+Name:    motion_csp_align
+Funtion: 将规划器基准对齐到实际位置
+Input:   position 驱动器位置单位
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void motion_csp_align(int32_t position)
 {
-    struct SPInput *input = d_in;
-    struct SPOutput output;
-    
-    output = sp_handle(input);
+    sMotionCtx.active = 0U;
+    sMotionCtx.feed_origin_valid = 0U;
+    sMotionCtx.applied_cut_complete = sMotionCtx.cut_complete_version;
+    sp_sync_position(position / MOTION_CSP_POSITION_UNITS_PER_MM);
+}
 
-    if (output.status != SPStatusIdle)
+/*********************************************************
+Name:    motion_csp_stop
+Funtion: 停止轨迹并消费已经发布的启动指令
+Input:   无
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void motion_csp_stop(void)
+{
+    sMotionCtx.active = 0U;
+    sMotionCtx.applied_start = sMotionCtx.start_version;
+    sMotionCtx.applied_stop = sMotionCtx.stop_version;
+    sp_sync_position(0.0f);
+}
+
+/*********************************************************
+Name:    motion_csp_step
+Funtion: 执行一个 CSP 轨迹周期
+Input:   position 实际位置，velocity 实际速度，target 目标位置
+Output:  1 有目标，0 空闲，-1 停止或异常
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+int motion_csp_step(int32_t position, int32_t velocity, int32_t *target)
+{
+    uint32_t version = sMotionCtx.param_version;
+    uint32_t limit_feedback = sMotionCtx.limit_feedback;
+    struct SPInput input;
+    struct SPOutput output;
+    double target_units;
+
+    // 停止版本优先，冻结当前轨迹后再处理后续启动。
+    if (sMotionCtx.applied_stop != sMotionCtx.stop_version)
     {
-        if (output.error == SPErrorNone)
+        uint8_t was_active = sMotionCtx.active;
+        motion_csp_stop();
+        return was_active ? -1 : 0;
+    }
+    if (sMotionCtx.applied_start != sMotionCtx.start_version)
+    {
+        sMotionCtx.applied_start = sMotionCtx.start_version;
+        if ((sMotionCtx.params_ready == 0U) || ((limit_feedback & MOTION_LIMIT_VALID_BIT) == 0U) ||
+            (MOTION_CSP_POSITION_UNITS_PER_MM <= 0.0f) ||
+            (MOTION_CSP_VELOCITY_UNITS_PER_MM_S <= 0.0f))
         {
-            memcpy(d_out, &output, sizeof(struct SPOutput));
-            return true;
+            return -1;
+        }
+        if (sMotionCtx.applied_params != version)
+        {
+            // 高优先级消费者读取已发布槽期间，低优先级生产者无法抢占。
+            __DMB();
+            sp_init_params(&sMotionCtx.csp_params[version & 1U]);
+            sMotionCtx.applied_params = version;
+        }
+        // 从驱动器实际位置启动规划，避免使能时目标跳变。
+        motion_csp_align(position);
+        sMotionCtx.active = sp_set_command(SPCommandTrace);
+        if (sMotionCtx.active == 0U)
+        {
+            return -1;
         }
     }
-    return false;
+    if (sMotionCtx.active == 0U)
+    {
+        return 0;
+    }
+
+    memset(&input, 0, sizeof(input));
+    input.Cutter.cur_pos = position / MOTION_CSP_POSITION_UNITS_PER_MM;
+    input.Cutter.cur_vel = velocity / MOTION_CSP_VELOCITY_UNITS_PER_MM_S;
+    if (!encoder_read_feedback(&input.pipe_len, &input.pipe_vel))
+    {
+        motion_csp_stop();
+        return -1;
+    }
+    input.end_sensor_detected = (limit_feedback & MOTION_LIMIT_END_BIT) != 0U;
+    input.zero_sensor_detected = (limit_feedback & MOTION_LIMIT_ZERO_BIT) != 0U;
+    if (sMotionCtx.feed_origin_valid == 0U)
+    {
+        sMotionCtx.feed_origin = input.pipe_len;
+        sMotionCtx.feed_origin_valid = 1U;
+    }
+    input.pipe_len -= sMotionCtx.feed_origin;
+    if (sMotionCtx.applied_cut_complete != sMotionCtx.cut_complete_version)
+    {
+        if (sp_set_command(SPCommandStop))
+        {
+            sMotionCtx.applied_cut_complete = sMotionCtx.cut_complete_version;
+        }
+    }
+    output = sp_handle(&input);
+    if ((output.error != SPErrorNone) || (output.status == SPStatusEmergencyStop))
+    {
+        motion_csp_stop();
+        return -1;
+    }
+    if (output.status == SPStatusIdle)
+    {
+        sMotionCtx.active = 0U;
+        return 0;
+    }
+    target_units = (double)output.Cutter.expected_pos * MOTION_CSP_POSITION_UNITS_PER_MM;
+    if (!(target_units >= INT32_MIN && target_units <= INT32_MAX))
+    {
+        motion_csp_stop();
+        return -1;
+    }
+    *target = (int32_t)target_units;
+    return 1;
 }
 
 /* USER CODE END 0 */
@@ -231,9 +388,6 @@ int cutter_params_calculate(void *d_in, void *d_out)
  **/
 int cutter_home_task(int phase)
 {
-    struct ServoMessage msg;
-    MotionSystemParams *system;
-    eExtiInput input;
     
     return  0;
 }
@@ -246,113 +400,85 @@ int cutter_home_task(int phase)
  **/
 int cutter_start_task(int phase)
 {
-    struct ServoRunningTarget *target;
+    struct ServoRunningTarget target = {0};
+    struct ServoEcatCtrl disable = Servo_SwitchOff;
     struct ServoMessage msg;
-    eExtiInput input;
-    eResultType ret = 0;
-    int ctrl = 0;
+    eResultType ret = TaskRetWait;
+    uint8_t ctrl = 0U;
     
-    target = pvPortMalloc(sizeof(struct ServoRunningTarget));
-    
-    switch(phase)
+    disable.stateExecute = ServoPhase_Hold;
+    switch (phase)
     {
         case PHASE_A:
-        {
-            // 传感器无异常
-//            if(gpio_read(Input2) == GPIO_PIN_SET)
-//            {
-//                ret = 0;
-//                break;
-//            }
-            
-            // 读取零点位置
-            
-            
-            // 是否报错
-            
-               
-            // 初始化参数
+            if (sMotionCtx.params_ready == 0U)
+            {
+                return TaskRetFail;
+            }
             ctrl = CmdServoReset;
-            xQueueSend(QueueMovingCtrl, &ctrl,0);
-            
-            task_phase_switch(PHASE_B);//状态切换
-        }break;
-        
-        case PHASE_B:
-        {
-            // 判断是否在零点位置 不在则先运行到零点位置
-            if(1)
+            if (xQueueSend(QueueMovingCtrl, &ctrl, 0U) == pdTRUE)
             {
-                xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &Servo_PP_OP, 0);
-                task_phase_switch(PHASE_D);
+                task_phase_switch(PHASE_B);
             }
-            else //在零点位置
-            {
-                // 启动伺服电机
-                xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &Servo_CSV_OP, 0);
-                task_phase_switch(PHASE_C);//状态切换
-            }
+            break;
 
-            
-            
-        }break;
-        
-        case PHASE_C:{
-            if(xQueueReceive(qMsgServoInfo, &msg,0) == pdTRUE)
+        case PHASE_B:
+            if (xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &disable, 0U) == pdTRUE)
             {
-                if((msg.id == SLAVES_ONE) &&(msg.ins == InsServoCtrl))
+                task_phase_switch(PHASE_C);
+            }
+            break;
+
+        case PHASE_C:
+            if (xQueueReceive(qMsgServoInfo, &msg, 0U) == pdTRUE)
+            {
+                if (msg.ret != InsRetSucc)
                 {
-                    if(msg.ret == 1)
-                    {
-                        ctrl = CmdServoStart;
-                        xQueueSend(QueueMovingCtrl, &ctrl,0);
-                        
-                        task_phase_switch(PHASE_E);
-                        
-                    }
+                    return TaskRetFail;
+                }
+                if (xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &Servo_PP_OP, 0U) == pdTRUE)
+                {
+                    task_phase_switch(PHASE_D);
                 }
             }
-        }break;
-        
-        case PHASE_D:{
-            // 启动送件机构
-            
-            if(xQueueReceive(qMsgServoInfo, &msg, 0) == pdTRUE)  // 接收伺服启动成功信息
+            break;
+
+        case PHASE_D:
+            if (xQueueReceive(qMsgServoInfo, &msg, 0U) == pdTRUE)
             {
-                if((msg.id == SLAVES_ONE) &&(msg.ins == InsServoCtrl))
+                if (msg.ret != InsRetSucc)
                 {
-                    if(msg.ret == 1)
-                    {
-                        // 发送零点位置数据
-                        vTaskDelay(300);//使能以后需要等待300ms才可以发送运动数据
-                        target->profileSpeed = MM_CONVERT_INC(240);//240mm/s的速度
-                        target->targetPosi = 0;//零点位置数据
-                        target->extraOpt = 0;//以绝对位置的方式运行
-                        
-                        xQueueSend(qMsgRunningData[SLAVES_ONE], target, 0);
-                        task_phase_switch(PHASE_E);
-                    }
+                    return TaskRetFail;
+                }
+                target.profileSpeed = MM_CONVERT_INC(240);
+                if (xQueueSend(qMsgRunningData[SLAVES_ONE], &target, 0U) == pdTRUE)
+                {
+                    task_phase_switch(PHASE_E);
                 }
             }
-        }break;
-        
-        case PHASE_E:{
-            if(gServoRunning[SLAVES_ONE].gExtraStatus == ServoExtraState_TargetReach)// 到达零点位置
+            break;
+
+        case PHASE_E:
+        {
+            int32_t position = gServoRunning[SLAVES_ONE].gActualPosition;
+            if ((gServoRunning[SLAVES_ONE].gExtraStatus == ServoExtraState_TargetReach) &&
+                (position >= -MOTION_ZERO_POS_TOLERANCE) && (position <= MOTION_ZERO_POS_TOLERANCE) &&
+                (xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &Servo_CSP_OP, 0U) == pdTRUE))
             {
-                ret = TaskRetFinish;    //启动完成
-                
+                task_phase_switch(PHASE_F);
             }
-            
-        }break;
-        
-        case PHASE_F:{
-            
-        }break;
-        
+            break;
+        }
+
+        case PHASE_F:
+            if (xQueueReceive(qMsgServoInfo, &msg, 0U) == pdTRUE)
+            {
+                ret = (msg.ret == InsRetSucc) ? TaskRetFinish : TaskRetFail;
+            }
+            break;
+
         default:
             break;
     }
-            
     return  ret;
 }
 
@@ -366,13 +492,19 @@ int cutter_motion_control_task(int phase)
 {
     switch(phase)
     {
-        case 1:{
-        
-        sp_set_command(SPCommandTrace);  
+        case PHASE_A:
+        {
+        {
+            uint8_t command = CmdServoStart;
+            if (xQueueSend(QueueMovingCtrl, &command, 0U) == pdTRUE)
+            {
+                task_phase_switch(PHASE_B);
+            }
+        }
         
         }break;
         
-        case 2:{
+        case PHASE_B:{
         
         }break;
         
@@ -464,23 +596,14 @@ int cutter_motion_test_task(int phase)
  **/
 int cutter_motion_quit_task(int phase)
 {
-    int cmd;
-    eResultType ret = TaskRetWait;
-    
-    // 停止控制算法运行
-    cmd = CmdServoStop;
-    xQueueSend(QueueMovingCtrl, &cmd,0);
-    
-    // 发送参数清理数据
-    xQueueSend(qMsgRunningData[SLAVES_ONE], &CSP_INIT_CTRL, 0);
-    
-    //失能伺服电机
-    xQueueSend(qMsgRunningCtrl[SLAVES_ONE], &Servo_SwitchOff, 0);
-    
-    //保存当前位置信息
-    ret = TaskRetFinish;
-    
-    return ret;
+    uint8_t command = CmdServoStop;
+    struct ServoEcatCtrl disable = Servo_SwitchOff;
+
+    (void)phase;
+    disable.stateExecute = ServoPhase_Hold;
+    xQueueSendToFront(QueueMovingCtrl, &command, 0U);
+    xQueueOverwrite(qMsgRunningCtrl[SLAVES_ONE], &disable);
+    return TaskRetFinish;
 }
 #endif
 
@@ -508,7 +631,7 @@ void OvertimeSet(uint8_t opt, int sec)
     }
     else if(opt == TimerReset)
     {
-        if(xTimerGetPeriod(TimerSystemTimeout) != sec*1000)
+        if(xTimerGetPeriod(TimerSystemTimeout) != (TickType_t)sec * 1000U)
         {
              xTimerChangePeriod(TimerSystemTimeout,sec*1000,0);
         }
@@ -535,7 +658,6 @@ Other:
 void TimerTask_CallBack(TimerHandle_t xTimer)
 {
     int timeid = 0;
-    int msg;
     
     timeid = (int)pvTimerGetTimerID(xTimer);
     switch (timeid)
@@ -579,6 +701,7 @@ void system_phase_switch(int next)
 {
     taskENTER_CRITICAL();
     MotionSystem.main_phase = next;
+    MotionSystem.sub_phase = PHASE_A;
     taskEXIT_CRITICAL();
 }
 
@@ -592,91 +715,37 @@ void system_phase_switch(int next)
  **/
 void moving_control_process(void *pvParameters)
 {
-    int ret = 0, ctrl = 0;
-    
-    struct SPInput *input;
-    struct SPOutput *output;
-    
-    struct ServoRunningTarget *target;
-    
-    QueueMovingCtrl = xQueueCreate(2, sizeof(uint8_t)); // 运动控制命令队列
-    SemaMovingExecute = xSemaphoreCreateBinary();   // 运动控制执行信号
-    
-    input = pvPortMalloc(sizeof(struct SPInput));
-    output = pvPortMalloc(sizeof(struct SPOutput));
-    target = pvPortMalloc(sizeof(struct ServoRunningTarget));
-    
-    // 运行控制定时器
-//    TimerMovingExecute = xTimerCreate((const char *)"execute", (TickType_t)MOVING_EXECUTE_PERIOD,
-//                                  (UBaseType_t)pdTRUE, (void *)MOVING_EXECUTE_ID, TimerTask_CallBack);
-    // 参数初始化
-    cutter_params_initial();    
-    
+    uint8_t command;
+
+    cutter_params_initial();
     while (1)
     {
-        // 接收控制指令
-        if (xQueueReceive(QueueMovingCtrl, &ctrl, 1) == pdTRUE)
+        if (xQueueReceive(QueueMovingCtrl, &command, portMAX_DELAY) == pdTRUE)
         {
-            switch(ctrl)
+            switch (command)
             {
                 case CmdServoReset:
-                    xSemaphoreTake(SemaMovingExecute,0);
+                    sMotionCtx.stop_version++;
+                    sMotionCtx.params_ready = 0U;
                     cutter_params_initial();
                     break;
-                
                 case CmdServoStart:
-                    sp_set_command(SPCommandTrace);
-                    xSemaphoreGive(SemaMovingExecute);
+                    __DMB();
+                    sMotionCtx.start_version++;
                     break;
-                
+                case CmdServoCutComplete:
+                    sMotionCtx.cut_complete_version++;
+                    break;
                 case CmdServoStop:
-                    sp_set_command(SPCommandStop);
-                    xSemaphoreTake(SemaMovingExecute,0);
+                case CmdServoSuspend:
+                    sMotionCtx.stop_version++;
                     break;
-                
-                case CmdServoSuspend:   // 暂停
-                    xSemaphoreTake(SemaMovingExecute,0);
-                    vTaskSuspend(NULL);
-                    break;
-                
-                case CmdServoResume:    // 恢复
-                    xSemaphoreTake(SemaMovingExecute,0);
-                    vTaskResume(NULL);
-                    break;
-                
                 default:
                     break;
             }
         }
-          
-        // 更新位置数据 并 运行控制算法并发送相关控制数据
-        if(xSemaphoreTake(SemaMovingExecute, 0) == pdTRUE)
-        {
-            // 更新位置数据
-            cutter_params_update(input);
-            
-            // 运行控制算法并发送相关控制数据
-            ret = MotionSystem.moving_control(input, output);
-            if(ret)
-            {
-                // 发送实时位置数据
-                target->profileSpeed = output->Cutter.expected_vel;
-                target->targetPosi = output->Cutter.expected_pos;
-                
-                xQueueSend(qMsgRunningData[SLAVES_ONE], target, 0);
-                
-                xSemaphoreGive(SemaMovingExecute);
-            }
-            else
-            {
-                    // 发送运算错误消息
-            }
-        }
-        
-        vTaskDelay(10);
     }
 }
-
 
 /**
  * @brief: 运动系统控制线程
@@ -688,10 +757,13 @@ void moving_control_process(void *pvParameters)
 void motion_system_process(void *pvParameters)
 {
     eResultType ret;
-    int msg, cmd;
-    
+    uint8_t msg, cmd;
+    uint32_t start_time = 0U;
+
+    QueueMovingCtrl = xQueueCreate(2, sizeof(uint8_t));
     QueueMotionMsg = xQueueCreate(3, sizeof(uint8_t));
     QueueMotionCmd = xQueueCreate(3, sizeof(uint8_t));
+    configASSERT(QueueMovingCtrl && QueueMotionMsg && QueueMotionCmd);
     
     SemaTimeout = xSemaphoreCreateBinary();
     
@@ -699,15 +771,16 @@ void motion_system_process(void *pvParameters)
                                   (UBaseType_t)pdFALSE, (void *)SYSTEM_TIMEOUT_ID, TimerTask_CallBack);
         
     /* create moving control task  */
-    xTaskCreate((TaskFunction_t)moving_control_process, (char *)"moving", (uint16_t)High_STK_SIZE,
-                    (void *)NULL, (UBaseType_t)Low_PRIO, (TaskHandle_t *)&MovingControl_Handler);
+    BaseType_t moving_created = xTaskCreate(moving_control_process, "moving", High_STK_SIZE, NULL,
+                                             Low_PRIO, &MovingControl_Handler);
+    configASSERT(moving_created == pdPASS);
         
     MotionSystem.main_phase = SysInit;
     
     while (1)
     {
         // ECAT 网络检测
-        if (xQueueReceive(qMsgEcatState, &msg, 1) == pdTRUE)
+        if ((qMsgEcatState != NULL) && (xQueueReceive(qMsgEcatState, &msg, 1) == pdTRUE))
         {
             switch(msg)
             {
@@ -738,6 +811,16 @@ void motion_system_process(void *pvParameters)
             }
         }
             
+        if (sMotionCtx.stop_requested != 0U)
+        {
+            sMotionCtx.stop_requested = 0U;
+            xQueueReset(QueueMotionCmd);
+            if ((MotionSystem.main_phase == SysStart) || (MotionSystem.main_phase == SysRunning))
+            {
+                system_phase_switch(SysQuit);
+            }
+        }
+
         switch (MotionSystem.main_phase)
         {
         case SysInit:   
@@ -749,9 +832,6 @@ void motion_system_process(void *pvParameters)
             if(MotionSystem.ecat == Ecat_Using)
             {
                 system_phase_switch(SysIdle);
-                //ethercat网络完成后，就开始寻零
-                cmd = CmdStart;
-                xQueueSend(QueueMotionCmd, &cmd,0);
             }
             
             //切换到下一个状态
@@ -764,19 +844,23 @@ void motion_system_process(void *pvParameters)
             {
                 system_phase_switch(SysError);
             }
-            else if (xQueueReceive(QueueMotionCmd, &cmd, 1) == pdTRUE)
+            else if ((MotionSystem.ecat == Ecat_Using) &&
+                     (xQueueReceive(QueueMotionCmd, &cmd, 1) == pdTRUE))
             {
                 if (cmd == CmdStart)
                 {
                     MotionSystem.initial = cutter_start_task;
                     MotionSystem.execute = cutter_motion_control_task;
-                    MotionSystem.quit =  cutter_motion_quit_task;
-                    MotionSystem.moving_control = cutter_params_calculate;
-                    
+                    MotionSystem.quit = cutter_motion_quit_task;
+                    start_time = HAL_GetTick();
                     system_phase_switch(SysStart);
                 }
                 else if (cmd == CmdTest)
                 {
+                    MotionSystem.initial = cutter_motion_test_task;
+                    MotionSystem.execute = NULL;
+                    MotionSystem.quit = cutter_motion_quit_task;
+                    start_time = HAL_GetTick();
                     system_phase_switch(SysStart);
                 }
                 else
@@ -796,97 +880,65 @@ void motion_system_process(void *pvParameters)
         break;
         
         case SysStart:
-        {
-            // 查看网络状态
-            if (MotionSystem.ecat == Ecat_Suspend)
+            if (MotionSystem.ecat != Ecat_Using)
             {
                 system_phase_switch(SysError);
+                break;
             }
-            
-            // 监控 运行过程
+
+            if ((HAL_GetTick() - start_time) >= MOTION_START_TIMEOUT_MS)
+            {
+                system_phase_switch(SysQuit);
+                break;
+            }
             ret = MotionSystem.initial(MotionSystem.sub_phase);
-            if(ret == TaskRetFinish)
+            if (ret == TaskRetFinish)
             {
-                // 发送执行完成消息
-                printf("ok\n");
-                //system_phase_switch(SysRunning);
+                system_phase_switch((MotionSystem.execute != NULL) ? SysRunning : SysIdle);
             }
-            else if(ret == TaskRetFail)
+            else if ((ret == TaskRetFail) || (ret == TaskRetTimeout))
             {
-                // 发送执行异常消息
-                system_phase_switch(SysError);
-            }
-            else if(ret == TaskRetTimeout)
-            {
-                // 发送执行超时消息
-                system_phase_switch(SysError);
-            }
-        }break;
-        
-        case SysRunning:
-        {
-            // 查看网络状态
-            if (MotionSystem.ecat == Ecat_Suspend)
-            {
-                system_phase_switch(SysError);
-                continue;
-            }
-            
-            // 接收 操作指令
-            if (xQueueReceive(QueueMotionCmd, &cmd, 1) == pdTRUE)
-            {
-                if (cmd == CmdStop)
-                {
-                    OvertimeSet(TimerStop, 10);
-                    system_phase_switch(SysQuit);
-                    continue;
-                }
-                else
-                {
-                    // 发送异常指令消息
-                    
-                    system_phase_switch(SysQuit);
-                    continue;
-                }
-            }
-            
-            // 监控 运行过程
-            ret = MotionSystem.execute(MotionSystem.sub_phase);
-            if(ret == TaskRetFinish)
-            {
-                // 发送执行完成消息
                 system_phase_switch(SysQuit);
             }
-            else if(ret == TaskRetFail)
+            break;
+
+        case SysRunning:
+            if (MotionSystem.ecat != Ecat_Using)
             {
-                // 发送执行异常消息
                 system_phase_switch(SysError);
+                break;
             }
-            else if(ret == TaskRetTimeout)
+            if (xQueueReceive(QueueMotionCmd, &cmd, 0U) == pdTRUE)
             {
-                // 发送执行超时消息
-                system_phase_switch(SysError);
+                if (cmd == CmdCutComplete)
+                {
+                    cmd = CmdServoCutComplete;
+                    (void)xQueueSend(QueueMovingCtrl, &cmd, 0U);
+                }
+                break;
             }
-            
-            // 执行完处理
-            system_phase_switch(SysIdle);
-        }
-        break;
-        
+
+            ret = MotionSystem.execute(MotionSystem.sub_phase);
+            if ((ret == TaskRetFinish) || (ret == TaskRetFail) || (ret == TaskRetTimeout))
+            {
+                system_phase_switch(SysQuit);
+            }
+            break;
+
         case SysQuit:
-        {
-            
+            if (MotionSystem.quit != NULL)
+            {
+                MotionSystem.quit(MotionSystem.sub_phase);
+            }
             system_phase_switch(SysIdle);
-        }
-        
+            break;
+
         case SysError:
-        {
-            // 确认并处理异常
-            
-            // 返回正常状态
-            system_phase_switch(SysIdle);
-        }
-        break;
+            if (MotionSystem.ecat == Ecat_Using)
+            {
+                system_phase_switch(SysIdle);
+            }
+            break;
 
         default:
             break;
@@ -894,6 +946,47 @@ void motion_system_process(void *pvParameters)
 
         vTaskDelay(10);
     }
+}
+
+/*********************************************************
+Name:    motion_request
+Funtion: 从应用任务提交显式工艺命令
+Input:   command 启动、停止或测试命令
+Output:  队列是否接受命令
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+int motion_request(eMotionCtrlCommand command)
+{
+    uint8_t value = (uint8_t)command;
+
+    if ((QueueMotionCmd == NULL) || (MotionSystem.ecat != Ecat_Using) ||
+        ((command == CmdStart) && ((sMotionCtx.limit_feedback & MOTION_LIMIT_VALID_BIT) == 0U)))
+    {
+        return false;
+    }
+    if (command == CmdStop)
+    {
+        sMotionCtx.stop_requested = 1U;
+        return true;
+    }
+    return xQueueSend(QueueMotionCmd, &value, 0U) == pdTRUE;
+}
+
+/*********************************************************
+Name:    motion_set_limit_feedback
+Funtion: 发布已确认极性的零位和终点输入
+Input:   zero_detected 零位有效，end_detected 终点有效
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void motion_set_limit_feedback(bool zero_detected, bool end_detected)
+{
+    sMotionCtx.limit_feedback = MOTION_LIMIT_VALID_BIT | (zero_detected ? MOTION_LIMIT_ZERO_BIT : 0U) |
+                                 (end_detected ? MOTION_LIMIT_END_BIT : 0U);
 }
 
 /* USER CODE END 2 */

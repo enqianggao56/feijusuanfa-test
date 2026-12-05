@@ -25,6 +25,22 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#ifndef ETHERCAT_PDO_RX_BUDGET_US
+#define ETHERCAT_PDO_RX_BUDGET_US 300U
+#endif
+
+// MM_CONVERT_INC 在电子齿轮生效时为 10 单位/mm；1 ms 步长上限应覆盖
+// 最大速度(mm/s) × 实际单位/mm × 0.001 s，向上取整。齿轮未生效时按实际比例配置。
+#ifndef ETHERCAT_MISSED_CYCLE_LIMIT
+#define ETHERCAT_MISSED_CYCLE_LIMIT 1U
+#endif
+#if ETHERCAT_MISSED_CYCLE_LIMIT < 1U
+#error ETHERCAT_MISSED_CYCLE_LIMIT must be positive
+#endif
+#ifndef ETHERCAT_CSP_MAX_STEP
+#define ETHERCAT_CSP_MAX_STEP 10U
+#endif
+
 #define PP_SetImmediately_OPT   1<<Bit_PP_SetImmediately
 #define PP_REL_POSITION_OPT     1<<Bit_PP_AbsOrRel
 
@@ -154,7 +170,7 @@ struct ServoMessage
 struct ServoRunningTarget
 {
     uint16_t extraOpt;
-    uint16_t commandPolarity;
+    uint16_t commandPolarity; // 当前 RxPDO 未映射 0x607E，此字段不下发
     int32_t profileSpeed;
     int32_t targetPosi;
     int32_t targetSpeed;
@@ -173,6 +189,8 @@ typedef struct
     char *pSalverName;
     eServoStates gCurStatus;
     eServoExtraStates gExtraStatus;
+    volatile int32_t gActualPosition;
+    volatile int32_t gActualVelocity;
     
     struct ServoEcatCtrl *gEcatCtrl;
     struct ServoRunningTarget *gControl;
@@ -207,6 +225,8 @@ extern const struct ServoRunningTarget PP_CCW_CTRL;
 /* Exported macro ------------------------------------------------------------*/
 /* USER CODE BEGIN EM */
 extern TaskHandle_t Ethercat_Control_Handler;
+extern TaskHandle_t Ethercat_Process_Handler;
+extern volatile uint32_t gEthercatTimerSequence;
 
 extern QueueHandle_t qMsgEcatState;
 extern QueueHandle_t qMsgServoInfo;
@@ -223,7 +243,7 @@ extern ServoRunning gServoRunning[ALL_OF_SLAVES];
 
 /* Exported functions prototypes ---------------------------------------------*/
 /* USER CODE BEGIN EFP */
-extern int ethercat_control_process(void *pvParameters);
+extern void ethercat_control_process(void *pvParameters);
 
 /* USER CODE END EFP */
 

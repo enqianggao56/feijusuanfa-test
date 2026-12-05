@@ -10,10 +10,6 @@
 
 #include "tim.h"
 
-#define  timercmp(a, b, CMP)                                \
-  (((a)->tv_sec == (b)->tv_sec) ?                           \
-   ((a)->tv_usec CMP (b)->tv_usec) :                        \
-   ((a)->tv_sec CMP (b)->tv_sec))
 #define  timeradd(a, b, result)                             \
   do {                                                      \
     (result)->tv_sec = (a)->tv_sec + (b)->tv_sec;           \
@@ -34,16 +30,22 @@
     }                                                       \
   } while (0)
 
+#define OSAL_SECONDS_MODULUS 50001U
 #define USECS_PER_SEC   1000000
 #define USECS_PER_TICK  (USECS_PER_SEC / CFG_TICKS_PER_SECOND)
 
 
 int gettimeofday(timeval *tv)
 {
-    volatile uint32_t sec,us;
+    uint32_t sec, us, verify_sec;
 
-    sec = __HAL_TIM_GET_COUNTER(&htim12);
-    us = __HAL_TIM_GET_COUNTER(&htim5);
+    do
+    {
+        sec = __HAL_TIM_GET_COUNTER(&htim12);
+        us = __HAL_TIM_GET_COUNTER(&htim5);
+        verify_sec = __HAL_TIM_GET_COUNTER(&htim12);
+        // 翻转后的首个微秒可能早于从定时器进位
+    } while ((sec != verify_sec) || (us == 0U));
     
     tv->tv_usec = us;
     tv->tv_sec = sec;
@@ -87,7 +89,7 @@ void osal_timer_start (osal_timert * self, uint32 timeout_usec)
    timeout.tv_usec = timeout_usec % USECS_PER_SEC;
    timeradd (&start_time, &timeout, &stop_time);
 
-   self->stop_time.sec = stop_time.tv_sec;
+   self->stop_time.sec = stop_time.tv_sec % OSAL_SECONDS_MODULUS;
    self->stop_time.usec = stop_time.tv_usec;
 }
 
@@ -95,14 +97,19 @@ boolean osal_timer_is_expired (osal_timert * self)
 {
    timeval current_time;
    timeval stop_time;
-   int is_not_yet_expired;
+   uint32_t elapsed_sec;
 
    gettimeofday (&current_time);
    stop_time.tv_sec = self->stop_time.sec;
    stop_time.tv_usec = self->stop_time.usec;
-   is_not_yet_expired = timercmp (&current_time, &stop_time, <);
-
-   return is_not_yet_expired == FALSE;
+   // SOEM 超时远小于半个秒计数器周期
+   elapsed_sec = (current_time.tv_sec + OSAL_SECONDS_MODULUS - stop_time.tv_sec) %
+                 OSAL_SECONDS_MODULUS;
+   if (elapsed_sec == 0U)
+   {
+      return current_time.tv_usec >= stop_time.tv_usec;
+   }
+   return elapsed_sec <= OSAL_SECONDS_MODULUS / 2U;
 }
 
 void *osal_malloc(size_t size)

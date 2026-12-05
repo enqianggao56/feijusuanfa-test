@@ -260,9 +260,8 @@ int ecx_outframe(ecx_portt *port, int idx, int stacknumber)
       stack = &(port->redport->stack);
    }
    lp = (*stack->txbuflength)[idx];
-//   rval = bfin_EMAC_send((*stack->txbuf)[idx], lp);
-     rval = EthWrPacket((*stack->txbuf)[idx], lp);
-   (*stack->rxbufstat)[idx] = EC_BUF_TX;
+   rval = EthWrPacket((*stack->txbuf)[idx], lp);
+   (*stack->rxbufstat)[idx] = (rval == lp) ? EC_BUF_TX : EC_BUF_ALLOC;
 
    return rval;
 }
@@ -315,7 +314,7 @@ int ecx_outframe_red(ecx_portt *port, int idx)
  */
 static int ecx_recvpkt(ecx_portt *port, int stacknumber)
 {
-   int lp, bytesrx;
+   int bytesrx;
    ec_stackT *stack;
 
    if (!stacknumber)
@@ -326,8 +325,6 @@ static int ecx_recvpkt(ecx_portt *port, int stacknumber)
    {
       stack = &(port->redport->stack);
    }
-   lp = sizeof(port->tempinbuf);
-   // bytesrx = bfin_EMAC_recv((*stack->tempbuf), lp);
    bytesrx = EthRdPacket((*stack->tempbuf));
    port->tempinbufs = bytesrx;
 
@@ -542,6 +539,10 @@ int ecx_waitinframe(ecx_portt *port, int idx, int timeout)
    int wkc;
    osal_timert timer;
 
+   if ((port->redstate == ECT_RED_NONE) && (port->rxbufstat[idx] == EC_BUF_ALLOC))
+   {
+      return EC_NOFRAME;
+   }
    osal_timer_start (&timer, timeout);
    wkc = ecx_waitinframe_red(port, idx, timer);
 

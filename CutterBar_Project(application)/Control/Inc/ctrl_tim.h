@@ -88,6 +88,13 @@ uint8_t encoder_get_direction(void);
 /* USER CODE END Private defines */
 
 
+#define ETHERCAT_TIM_IRQ_PRIORITY 5U
+#define ETHERCAT_TIM_COUNTER_HZ   10000000U
+
+void ethercat_timer_start(void);
+void ethercat_timer_stop(void);
+void ethercat_timer_adjust(int32_t adjust);
+
 #endif 
 
 /************************ (C) COPYRIGHT  *****END OF FILE****/

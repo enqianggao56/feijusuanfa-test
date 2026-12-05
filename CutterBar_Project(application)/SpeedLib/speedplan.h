@@ -142,7 +142,8 @@ struct SPOutput
 };
 
 // 初始化参数
-void sp_init_params(struct SPParams *params);
+void sp_init_params(const struct SPParams *params);
+void sp_sync_position(float position);
 
 /**
  * 判断参数合法性

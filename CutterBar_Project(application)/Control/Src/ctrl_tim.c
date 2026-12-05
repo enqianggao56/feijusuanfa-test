@@ -191,6 +191,63 @@ int encoder_update_value(void)
     return 0;
 }
 
+
+/*********************************************************
+Name:    ethercat_timer_start
+Funtion: 启动 EtherCAT 周期定时器
+Input:   无
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void ethercat_timer_start(void)
+{
+    __HAL_RCC_TIM2_CLK_ENABLE();
+    TIM2->CR1 = TIM_CR1_ARPE | TIM_CR1_URS;
+    TIM2->PSC = 19U;
+    TIM2->ARR = ETHERCAT_TIM_COUNTER_HZ / 1000U - 1U;
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->SR = 0U;
+    HAL_NVIC_ClearPendingIRQ(TIM2_IRQn);
+    HAL_NVIC_SetPriority(TIM2_IRQn, ETHERCAT_TIM_IRQ_PRIORITY, 0U);
+    HAL_NVIC_EnableIRQ(TIM2_IRQn);
+    TIM2->DIER = TIM_DIER_UIE;
+    TIM2->CR1 |= TIM_CR1_CEN;
+}
+
+/*********************************************************
+Name:    ethercat_timer_stop
+Funtion: 停止 EtherCAT 周期定时器
+Input:   无
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void ethercat_timer_stop(void)
+{
+    TIM2->DIER = 0U;
+    TIM2->CR1 &= ~TIM_CR1_CEN;
+    TIM2->SR = 0U;
+    HAL_NVIC_DisableIRQ(TIM2_IRQn);
+    HAL_NVIC_ClearPendingIRQ(TIM2_IRQn);
+}
+
+/*********************************************************
+Name:    ethercat_timer_adjust
+Funtion: 设置下一次更新装载的周期
+Input:   adjust 定时器计数差
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void ethercat_timer_adjust(int32_t adjust)
+{
+    TIM2->ARR = (uint32_t)((int32_t)(ETHERCAT_TIM_COUNTER_HZ / 1000U - 1U) + adjust);
+}
+
 /* USER CODE END 1 */
 
 /************************ (C) COPYRIGHT  *****END OF FILE****/

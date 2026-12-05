@@ -84,7 +84,8 @@ typedef enum
 {
     CmdTest,
     CmdStart,
-    CmdStop
+    CmdStop,
+    CmdCutComplete
 }eMotionCtrlCommand;
 
 typedef enum
@@ -94,6 +95,7 @@ typedef enum
     CmdServoStop,
     CmdServoSuspend,
     CmdServoResume,
+    CmdServoCutComplete,
 }eMotionServoCommand;
 
 typedef struct
@@ -147,7 +149,12 @@ typedef struct
 extern TaskHandle_t MovingControl_Handler;
 extern TaskHandle_t MotionSystem_Handler;
 
-void moving_process(void *pvParameters);
+int motion_request(eMotionCtrlCommand command);
+void motion_set_limit_feedback(bool zero_detected, bool end_detected);
+void motion_csp_align(int32_t position);
+void motion_csp_stop(void);
+int motion_csp_step(int32_t position, int32_t velocity, int32_t *target);
+void moving_control_process(void *pvParameters);
 void motion_system_process(void *pvParameters);
 
 /* USER CODE END EFP */

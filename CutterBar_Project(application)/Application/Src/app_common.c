@@ -13,6 +13,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "app_motion.h"
+#include "app_encoder.h"
 #include "ctrl_gpio.h"
 #include "app_ethercat.h"
 #include "tim.h"
@@ -88,6 +90,14 @@ void StartTask(void *argument)
       (void *)NULL, (UBaseType_t)Low_PRIO, (TaskHandle_t *)&test_process_Handler);
 #endif  
     
+#ifndef _TEST_
+    BaseType_t encoder_created = xTaskCreate(speed_encoder_process, "encoder", Low_STK_SIZE, NULL,
+                                             Medium_PRIO, &Speed_Encoder_Handler);
+    BaseType_t motion_created = xTaskCreate(motion_system_process, "motion", High_STK_SIZE, NULL,
+                                            Low_PRIO, &MotionSystem_Handler);
+    configASSERT(encoder_created == pdPASS && motion_created == pdPASS);
+#endif
+
     /* Infinite loop */
     for (;;)
     {

@@ -80,11 +80,10 @@ typedef struct PACKED
 {
     uint16_t ControlWord;    // 6040 0x60400010
     int8_t ModeofOperation;  // 6060 0x60600008
-    int32_t ProfileVelocity; // 6081 0x60810020
     int32_t TargetPostion;   // 607A 0x607A0020
+    uint32_t ProfileVelocity; // 6081 0x60810020
     int32_t TargetVelocity;  // 60FF 0x60FF0020
     int16_t TargetTorque;    // 6071 0x60710010
-    uint16_t CommandPolarity;// 607E 0x607E0010
 } PDO_Output;                // RxPDO
 
 typedef struct PACKED
@@ -94,8 +93,12 @@ typedef struct PACKED
     int32_t VelocityActualValue;   // 606C 0x606C0020
     int16_t TorqueActualValue;     // 6077 0x60770010
     int8_t ModeOfOperationDisplay; // 6061 0x60610008
+    uint16_t ErrorCode;            // 603F 0x603F0010
 } PDO_Input;                       // TxPDO
 PACKED_END
+
+typedef char PDO_Output_size_check[(sizeof(PDO_Output) == 17U) ? 1 : -1];
+typedef char PDO_Input_size_check[(sizeof(PDO_Input) == 15U) ? 1 : -1];
 
 /* USER CODE END PD */
 

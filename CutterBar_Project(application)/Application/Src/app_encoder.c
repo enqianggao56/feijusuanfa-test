@@ -41,6 +41,17 @@
 /* USER CODE BEGIN PV */
 EncoderParams speedEncoder;
 
+typedef struct
+{
+    float length;
+    float velocity;
+    uint32_t timestamp;
+} EncoderFeedback;
+
+static EncoderFeedback gEncoderFeedback[2];
+static volatile uint32_t gEncoderVersion;
+static volatile uint32_t gEncoderReady;
+
 TaskHandle_t Speed_Encoder_Handler;
 
 /* USER CODE END PV */
@@ -61,43 +72,69 @@ TaskHandle_t Speed_Encoder_Handler;
  **/
 void speed_encoder_process(void *pvParameters)
 {
-    int posi = 0, speed = 0;
+    int position, previous_position;
+    uint32_t now, previous_time, elapsed, version;
 
-    // 读取编码器保存数据
-    read_para_data(SpeedEncoderParams_Addr, &posi, 4);
-
-    // 初始化参数
+    (void)pvParameters;
     encoder_init(ENCODER_LINE_MAX);
-    speedEncoder.gear  = (3.14*ENCODER_PERIMETER_MAX)/ENCODER_LINE_MAX;
-    
-    // 打开编码器
+    speedEncoder.gear = (3.14f * ENCODER_PERIMETER_MAX) / ENCODER_LINE_MAX;
     encoder_open();
+    previous_position = 0;
+    previous_time = HAL_GetTick();
 
     while (1)
     {
-        encoder_update_value();
+        vTaskDelay(pdMS_TO_TICKS(ENCODER_SAMPLE_PERIOD));
+        now = HAL_GetTick();
+        elapsed = now - previous_time;
+        if (elapsed == 0U)
+        {
+            continue;
+        }
 
-        // 位置信息
-        speedEncoder.cur_posi = encoderValue.cnt + encoderValue.circle * encoderValue.line;
+        taskENTER_CRITICAL();
+        position = (int)encoder_get_value() + encoderValue.circle * (int)encoderValue.line;
+        taskEXIT_CRITICAL();
+        speedEncoder.his_posi = previous_position;
+        speedEncoder.cur_posi = position;
+        speedEncoder.cur_speed = position - previous_position;
+        speedEncoder.actual_length = position * speedEncoder.gear;
+        speedEncoder.actual_speed = speedEncoder.cur_speed * speedEncoder.gear * 1000.0f / elapsed;
+        previous_position = position;
+        previous_time = now;
 
-        speedEncoder.his_posi = speedEncoder.cur_posi;
-        speedEncoder.buffer_posi[speedEncoder.buffer_posi_point] = speedEncoder.his_posi;
-        speedEncoder.buffer_posi_point = (speedEncoder.buffer_posi_point + 1) % ENCODER_LENGTH_MAX;
-
-        // 速度信息
-        speedEncoder.cur_speed = abs(speedEncoder.cur_posi - speedEncoder.his_posi);
-        speedEncoder.buffer_speed[speedEncoder.buffer_speed_point] = speedEncoder.cur_speed;
-        speedEncoder.buffer_speed_point = (speedEncoder.buffer_speed_point + 1) % ENCODER_LENGTH_MAX;
-
-        // 真实位置信息
-        speedEncoder.actual_length = speedEncoder.cur_posi * speedEncoder.gear;
-        speedEncoder.actual_speed = (speedEncoder.cur_speed * speedEncoder.gear)*ENCODER_SAMPLE_PERIOD;
-        speedEncoder.his_posi = speedEncoder.cur_posi;
-        
-        printf("actual_length = %f mm,actual_speed = %f mm/s\n",speedEncoder.actual_length,speedEncoder.actual_speed);
-        
-        vTaskDelay(100);
+        version = gEncoderVersion + 1U;
+        gEncoderFeedback[version & 1U].length = speedEncoder.actual_length;
+        gEncoderFeedback[version & 1U].velocity = speedEncoder.actual_speed;
+        gEncoderFeedback[version & 1U].timestamp = now;
+        __DMB();
+        gEncoderVersion = version;
+        gEncoderReady = 1U;
     }
+}
+
+/*********************************************************
+Name:    encoder_read_feedback
+Funtion: 读取完整编码器反馈快照
+Input:   length 长度，velocity 速度
+Output:  快照存在且未超时
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+int encoder_read_feedback(float *length, float *velocity)
+{
+    uint32_t version = gEncoderVersion;
+    const EncoderFeedback *feedback = &gEncoderFeedback[version & 1U];
+
+    __DMB();
+    if ((gEncoderReady == 0U) || ((HAL_GetTick() - feedback->timestamp) > ENCODER_SAMPLE_PERIOD * 3U))
+    {
+        return false;
+    }
+    *length = feedback->length;
+    *velocity = feedback->velocity;
+    return true;
 }
 
 /* USER CODE END 0 */

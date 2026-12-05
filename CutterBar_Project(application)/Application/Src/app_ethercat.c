@@ -22,11 +22,50 @@
 
 #include "tim.h"
 #include "ctrl_eth.h"
+#include "ctrl_tim.h"
+#include "app_motion.h"
 
 /* USER CODE END Includes */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define CONTROLWORD_MASK_STATE_COMMAND 0x000FU // 位 0..3 为 CiA 402 状态控制位
+#define CONTROLWORD_MASK_ENABLE_HALT 0x010FU // 位 0..3 为状态命令，位 8 为 Halt
+#define CONTROLWORD_MASK_PP_OPTIONS 0x0060U // PP 位 5 为立即更新，位 6 为相对定位
+#define ETHERCAT_AL_STATE_MASK 0x001FU // AL 状态低四位及错误指示位
+#define ETHERCAT_NS_PER_SECOND 1000000000LL
+#define ETHERCAT_DC_ARR_LIMIT_DIV 50U // 单周期最多调整标称周期的 2%
+#define ETHERCAT_DC_KP_DIV 5LL
+#define ETHERCAT_DC_KI_DIV 200LL
+#define ETHERCAT_DC_INTEGRAL_LIMIT_NS 1000000
+#define ETHERCAT_DC_CYCLE_NS      1000000U
+#define ETHERCAT_DC_SYNC0_SHIFT_NS 500000U
+#define ETHERCAT_DC_SM_SHIFT_NS    500000U
+#define ETHERCAT_DC_TX_PHASE_NS   300000
+#define ETHERCAT_DC_COPY_TIME_NS  62500U
+#define ETHERCAT_DC_RX_MARGIN_NS  50000U
+#define ETHERCAT_DC_LOCK_ERROR_NS 10000
+#define ETHERCAT_DC_LOCK_CYCLES   50U
+#define ETHERCAT_DC_BAD_CYCLES    5U
+#define ETHERCAT_WKC_BAD_CYCLES   3U
+#define ETHERCAT_AL_BUDGET_US     75U
+#define ETHERCAT_AL_POLL_CYCLES   10U
+#define ETHERCAT_FAULT_RETRIES    3U
+#define ETHERCAT_FAULT_RESET_WAIT_CYCLES 100U
+#define ETHERCAT_DC_WARMUP_CYCLES 2000U
+
+#if ETHERCAT_PDO_RX_BUDGET_US <= ETHERCAT_AL_BUDGET_US || ETHERCAT_PDO_RX_BUDGET_US >= 1000U
+#error Invalid EtherCAT cyclic receive budget
+#endif
+
+typedef enum
+{
+    EthercatBus_Cyclic,
+    EthercatBus_ServiceRequested,
+    EthercatBus_Service,
+    EthercatBus_StopPending,
+    EthercatBus_Recovery,
+} eEthercatBus;
 
 /* USER CODE END PD */
 
@@ -129,15 +168,15 @@ const struct ServoRunningTarget PP_CCW_CTRL = {
 };
 
 /* ether cat pdo configure parameters list */
-const uint32_t RxPdo_config[] = {0x60400010, 0x60600008, 0x60810020, 0x607A0020, 0x60FF0020, 0x60710010, 0x607E0010};//, 0x60830020, 0x60840020};
-const uint32_t TxPdo_config[] = {0x60410010, 0x60640020, 0x606C0020, 0x60770010, 0x60610008};
+static const uint32_t RxPdo_config[] = {0x60400010, 0x60600008, 0x607A0020, 0x60810020, 0x60FF0020, 0x60710010};
+static const uint32_t TxPdo_config[] = {0x60410010, 0x60640020, 0x606C0020, 0x60770010, 0x60610008, 0x603F0010};
 
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN PV */
 /* EtherCat parameter list */
-char IOmap[512] = {0};
+__ALIGNED(32) char IOmap[512] = {0};
 int IOmapSize = 0;
 
 PDO_Input *inputs[ALL_OF_SLAVES] = {NULL};
@@ -148,6 +187,7 @@ ServoRunning gServoRunning[ALL_OF_SLAVES] = {0};
 /* task parameter list */
 TaskHandle_t Ethercat_Control_Handler;
 TaskHandle_t Ethercat_Process_Handler;
+volatile uint32_t gEthercatTimerSequence;
 TaskHandle_t Ethercat_Status_Handler;
 
 QueueHandle_t qMsgEcatState = NULL;
@@ -156,6 +196,58 @@ QueueHandle_t qMsgServoInfo = NULL;
 
 QueueHandle_t qMsgRunningCtrl[ALL_OF_SLAVES] = {NULL};
 QueueHandle_t qMsgRunningData[ALL_OF_SLAVES] = {NULL};
+
+static struct
+{
+    // 控制任务独写发布槽及版本，PDO 任务读取。
+    struct ServoEcatCtrl ctrl_slots[2];
+    struct ServoRunningTarget target_slots[2];
+    uint32_t ctrl_target_version[2];
+    volatile uint32_t ctrl_version;
+    volatile uint32_t target_version;
+    // PDO 任务独占已消费版本与当前指令。
+    uint32_t ctrl_seen;
+    uint32_t target_seen;
+    struct ServoEcatCtrl ctrl_active;
+    struct ServoRunningTarget target_active;
+    // 仅总线初始化或恢复时配置任务读写。
+    uint8_t pdo_configured;
+    // PDO 任务独占故障重试和模式握手状态。
+    uint8_t fault_latched;
+    uint8_t fault_retries;
+    uint8_t reset_wait;
+    uint8_t csp_aligned;
+    uint8_t pp_await_ack;
+} sAxisCtx[ALL_OF_SLAVES];
+
+static struct
+{
+    // PDO 发布结果，控制任务读取。
+    struct ServoMessage result;
+    volatile uint32_t result_version;
+    // 控制、PDO、恢复任务按总线状态移交所有权。
+    volatile eEthercatBus bus;
+    // PDO 写，控制任务读。
+    volatile uint32_t can_service;
+    // 控制或恢复任务交还总线前递增，PDO 读取。
+    volatile uint32_t epoch;
+    // PDO 更新锁定状态及故障版本，控制任务读取。
+    volatile uint32_t dc_locked;
+    volatile uint32_t fault_version;
+    // 初始化或恢复时配置，周期运行时只读。
+    int expected_wkc;
+    // PDO 任务写，诊断任务和 Watch 读取。
+    struct
+    {
+        volatile int wkc;
+        volatile uint32_t wkc_loss;
+        volatile uint32_t missed_cycles;
+        volatile int32_t dc_phase_min;
+        volatile int32_t dc_phase_max;
+        volatile int32_t dc_arr_adjust;
+        volatile uint32_t dc_arr_clamps;
+    } diag;
+} sMasterCtx;
 
 /* USER CODE END PV */
 
@@ -179,18 +271,23 @@ Other:
 *********************************************************/
 int ethercat_network_verify(void)
 {
-    uint8_t i;
+    int slave;
 
-    /* Do we got expected number of slaves from config */
-    if (ec_slavecount < ALL_OF_SLAVES)
-        return false;
-
-    for (i = 0; i < ALL_OF_SLAVES; i++)
+    if ((ec_slavecount != ALL_OF_SLAVES) ||
+        ((size_t)ec_slavecount * (sizeof(PDO_Input) + sizeof(PDO_Output)) > sizeof(IOmap)))
     {
-        if (strcmp(ec_slave[SLAVES_ONE].name, servo_hc)) // gServoRunning[i].pSalverName))
-            return false;
+        return false;
     }
-    return 1;
+    for (slave = 1; slave <= ec_slavecount; slave++)
+    {
+        if ((strncmp(ec_slave[slave].name, "SGDXS-", 6U) != 0) &&
+            (strcmp(ec_slave[slave].name, servo_hc) != 0))
+        {
+            printf("Unsupported EtherCAT slave %d: %s\n", slave, ec_slave[slave].name);
+            return false;
+        }
+    }
+    return true;
 }
 
 /*********************************************************
@@ -204,77 +301,117 @@ Other:
 *********************************************************/
 int object_dirctionary_write(struct ServoRegister *reg)
 {
-    int size = 0;
-    uint32_t value = 0;
+    uint16_t slave = (uint16_t)reg->id + 1U;
+    int size = reg->size;
+    uint32_t value = 0U;
+    uint32_t mask;
 
-    ec_SDOwrite(reg->id, reg->main_addr, reg->sub_addr, FALSE, reg->size, &reg->value, EC_TIMEOUTRXM);
-    ec_SDOread(reg->id, reg->main_addr, reg->sub_addr, FALSE, &size, &value, EC_TIMEOUTRXM);
-    if ((size == reg->size) && (value == reg->value))
-    {
-        return true;
-    }
-    else
+    if ((slave < 1U) || (slave > (uint16_t)ec_slavecount) || (size < 1) || (size > 4) ||
+        (reg->main_addr == 0x607EU) ||
+        ((reg->main_addr >= 0x1600U) && (reg->main_addr <= 0x1C33U)))
     {
         return false;
     }
+    mask = UINT32_MAX >> (32 - size * 8);
+    return (ec_SDOwrite(slave, reg->main_addr, reg->sub_addr, FALSE, size, &reg->value, EC_TIMEOUTRXM) > 0) &&
+           (ec_SDOread(slave, reg->main_addr, reg->sub_addr, FALSE, &size, &value, EC_TIMEOUTRXM) > 0) &&
+           (size == reg->size) && ((value & mask) == (reg->value & mask));
 }
 
 /*********************************************************
-Name:   ethercat_pdo_configuration
-Funtion:
-Input:
-Output:
-Date:
-Author:	ouyang
-Other:
+Name:    ethercat_sdo_verify
+Funtion: 写入并回读配置对象
+Input:   slave 从站，index 和 subindex 对象地址，size 字节数，value 写入值
+Output:  对象配置是否成功
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static int ethercat_sdo_verify(uint16_t slave, uint16_t index, uint8_t subindex,
+                               int size, uint32_t value)
+{
+    int read_size = size;
+    uint32_t read_value = 0U;
+    int write_wkc = ec_SDOwrite(slave, index, subindex, FALSE, size, &value, EC_TIMEOUTRXM);
+    int read_wkc = ec_SDOread(slave, index, subindex, FALSE, &read_size, &read_value, EC_TIMEOUTRXM);
+
+    if ((write_wkc <= 0) || (read_wkc <= 0) || (read_size != size) || (read_value != value))
+    {
+        printf("EtherCAT %s slave %u %04x:%02x write=%d read=%d value=%lu expected=%lu\n",
+               ec_slave[slave].name, (unsigned)slave, (unsigned)index, (unsigned)subindex,
+               write_wkc, read_wkc, (unsigned long)read_value, (unsigned long)value);
+        while (ec_iserror())
+        {
+            printf("%s", ec_elist2string());
+        }
+        return false;
+    }
+    return true;
+}
+
+/*********************************************************
+Name:    ethercat_pdo_map_verify
+Funtion: 配置并回读一个 PDO 及其 SM 分配
+Input:   slave 从站，assignment SM 分配，mapping PDO，entries 条目，count 数量
+Output:  映射是否成功
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static int ethercat_pdo_map_verify(uint16_t slave, uint16_t assignment, uint16_t mapping,
+                                   const uint32_t *entries, uint8_t count)
+{
+    uint8_t i, zero = 0U;
+
+    if ((ec_SDOwrite(slave, assignment, 0U, FALSE, 1, &zero, EC_TIMEOUTRXM) <= 0) ||
+        (ec_SDOwrite(slave, mapping, 0U, FALSE, 1, &zero, EC_TIMEOUTRXM) <= 0))
+    {
+        return false;
+    }
+    for (i = 0U; i < count; i++)
+    {
+        if (!ethercat_sdo_verify(slave, mapping, i + 1U, 4, entries[i]))
+        {
+            return false;
+        }
+    }
+    return ethercat_sdo_verify(slave, mapping, 0U, 1, count) &&
+           ethercat_sdo_verify(slave, assignment, 1U, 2, mapping) &&
+           ethercat_sdo_verify(slave, assignment, 0U, 1, 1U);
+}
+
+/*********************************************************
+Name:    object_dirctionary_pdo_configuration
+Funtion: 设置 PDO 和 PreOP 同步对象
+Input:   slave SOEM 从站地址
+Output:  配置是否成功
+Date:    2026-12-05
+Author:  Codex
+Other:   无
 *********************************************************/
 int object_dirctionary_pdo_configuration(uint16_t slave)
 {
-    uint8_t i, u8val = 0x00;
-    uint16_t u16val = 0x00;
-    uint32_t u32val = 0x00;
-
-    /* RxPDO configurate 0x1600 */
-    u8val = 0;
-    ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 清除0x1c12数据
-
-    u8val = 0;
-    ec_SDOwrite(slave, 0x1600, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 设定为PDO映射中的映射数
-
-    for (i = 0; i < (sizeof(RxPdo_config) / sizeof(uint32_t)); i++)
+    sAxisCtx[slave - 1U].pdo_configured = 0U;
+    if (!ethercat_pdo_map_verify(slave, 0x1C12U, 0x1600U, RxPdo_config,
+                                 sizeof(RxPdo_config) / sizeof(RxPdo_config[0])) ||
+        !ethercat_pdo_map_verify(slave, 0x1C13U, 0x1A00U, TxPdo_config,
+                                 sizeof(TxPdo_config) / sizeof(TxPdo_config[0])))
     {
-        u32val = RxPdo_config[i];
-        ec_SDOwrite(slave, 0x1600, i + 1, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM); // 增加0x1600子索引
+        printf("EtherCAT slave %u PDO mapping failed\n", (unsigned)slave);
+        return false;
     }
-
-    u8val = sizeof(RxPdo_config) / sizeof(uint32_t);
-    ec_SDOwrite(slave, 0x1600, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 设定为PDO映射中的映射数
-
-    u16val = 0x1600;
-    ec_SDOwrite(slave, 0x1c12, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM); // 设定为所选的PDO映像配置
-    u8val = 0x01;
-    ec_SDOwrite(slave, 0x1c12, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 启用PDO配置
-
-    /* TxPDO configurate 0x1A00 */
-    u8val = 0;
-    ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 清除0x1c13数据
-    u8val = 0;
-    ec_SDOwrite(slave, 0x1A00, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 设定为PDO映射中的映射数
-
-    for (i = 0; i < (sizeof(TxPdo_config) / sizeof(uint32_t)); i++)
+    if (strncmp(ec_slave[slave].name, "SGDXS-", 6U) == 0)
     {
-        u32val = TxPdo_config[i];
-        ec_SDOwrite(slave, 0x1A00, i + 1, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM); // 增加0x1600子索引
+        if (!ethercat_sdo_verify(slave, 0x60C2U, 2U, 1, (uint8_t)-3) ||
+            !ethercat_sdo_verify(slave, 0x60C2U, 1U, 1, 1U))
+        {
+            return false;
+        }
+        // 写移相失败时保留固件值，记录写入和回读结果
+        (void)ethercat_sdo_verify(slave, 0x1C32U, 3U, 4, ETHERCAT_DC_SM_SHIFT_NS);
+        (void)ethercat_sdo_verify(slave, 0x1C33U, 3U, 4, ETHERCAT_DC_SM_SHIFT_NS);
     }
-    u8val = sizeof(TxPdo_config) / sizeof(uint32_t);
-    ec_SDOwrite(slave, 0x1A00, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 设定为PDO映射中的映射数
-
-    u16val = 0x1A00;
-    ec_SDOwrite(slave, 0x1c13, 0x01, FALSE, sizeof(u16val), &u16val, EC_TIMEOUTRXM); // 设定为所选的PDO映像配置
-
-    u8val = 1;
-    ec_SDOwrite(slave, 0x1c13, 0x00, FALSE, sizeof(u8val), &u8val, EC_TIMEOUTRXM); // 启用PDO配置
-
+    sAxisCtx[slave - 1U].pdo_configured = 1U;
     return true;
 }
 
@@ -329,7 +466,7 @@ int object_dirctionary_speed_configuration(uint16_t slave)
 
     // Max Profile Velocity (607Fh)
     u32val = 2147483647;
-	ec_SDOwrite(slave, 0x6081, 0x00, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
+	ec_SDOwrite(slave, 0x607F, 0x00, FALSE, sizeof(u32val), &u32val, EC_TIMEOUTRXM);
 
     // profile_velocity(6081h)
     u32val = 500;
@@ -586,695 +723,948 @@ Other:
 *********************************************************/
 uint8_t servomotor_control(int slave, ServoRunning *servoParams)
 {
-    uint16_t status_word = 0, control_word = 0;
-    uint8_t running_mode;
-    eInstructResult ret = InsRetPending;
-    
-    struct ServoEcatCtrl *gEcat;
-    struct ServoRunningTarget *gCtrl;
-        
-    gEcat = servoParams->gEcatCtrl;
-    gCtrl = servoParams->gControl;
-    
-    // get the original control_word word
-    status_word = inputs[slave]->StatusWord;
-    control_word = outputs[slave]->ControlWord;    
-    running_mode = inputs[slave]->ModeOfOperationDisplay;
+    PDO_Input *input = inputs[slave];
+    PDO_Output *output = outputs[slave];
+    struct ServoEcatCtrl *command = servoParams->gEcatCtrl;
+    struct ServoRunningTarget *target = servoParams->gControl;
+    uint16_t status = input->StatusWord;
+    uint16_t state = status & STATUSWORD_MASK_STATE;
+    uint16_t word = output->ControlWord;
+    int mode = input->ModeOfOperationDisplay;
+    eServoStates previous_state = servoParams->gCurStatus;
+    uint8_t result = InsRetPending;
+    int32_t position;
+    int64_t step;
+    int motion_result;
 
-    EC_PRINT("the slave %d status is 0x%04x\r\n", slave, status_word);
-    
-    // status and parameters deal
-    if ((status_word & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_FAULTREACTIONACTIVE) // Fault reaction active
+    servoParams->gActualPosition = input->PositionActualValue;
+    servoParams->gActualVelocity = input->VelocityActualValue;
+    servoParams->gExtraStatus = (eServoExtraStates)servomotor_statusword(mode, status);
+    // 锁存故障，仅在明确复位请求后进行有限次边沿重试。
+    if (((status & STATUSWORD_MASK_FAULT) != 0U) ||
+        ((mode == CyclicSyncPosition) && ((status & STATUSWORD_MASK_FOLLOWEING_ERROR) != 0U)))
     {
-        gServoRunning[slave].gCurStatus = ServoState_Fault;
-        control_word = CONTROLWORD_COMMAND_FAULTRESET;
-        
-        if(gEcat != NULL) 
-            gEcat->stateExecute = ServoPhase_Exec;
-    }
-    else if ((status_word & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_FAULT) // Fault
-    {
-        gServoRunning[slave].gCurStatus = ServoState_Fault;
-        control_word = CONTROLWORD_COMMAND_FAULTRESET;
-        
-        if(gEcat != NULL) 
-            gEcat->stateExecute = ServoPhase_Exec;
-    }
-    else if ((status_word & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_NOTREADYTOSWITCHON)
-    {
-        gServoRunning[slave].gCurStatus = ServoState_Init; // No Ready to switch On
-    }
-    else if ((status_word & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_SWITCHEDONDISABLED)
-    {
-        gServoRunning[slave].gCurStatus = ServoState_SwitchOnDisabled; // Switch on disabled
-        
-        if(gEcat != NULL) 
+        servoParams->gCurStatus = ServoState_Fault;
+        if (sAxisCtx[slave].fault_latched == 0U)
         {
-            if (gEcat->stateExecute == ServoPhase_Exec) // 状态切换
+            sMasterCtx.fault_version++;
+        }
+        sAxisCtx[slave].fault_latched = 1U;
+        word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+        if ((command != NULL) && (command->stateSwitch == ServoWork_SwitchOnDisabled) &&
+            (command->stateExecute == ServoPhase_Exec) &&
+            ((status & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_FAULT))
+        {
+            if (sAxisCtx[slave].reset_wait != 0U)
             {
-                if (gEcat->stateSwitch == ServoWork_ReadyToSwitchOn)
+                if (--sAxisCtx[slave].reset_wait == 0U)
                 {
-                    control_word = CONTROLWORD_COMMAND_SHUTDOWN;
+                    result = InsRetFail;
                 }
-                else if (gEcat->stateSwitch == ServoWork_SwitchedOn)
-                {
-                    control_word = CONTROLWORD_COMMAND_SHUTDOWN;
-                }
-                else if (gEcat->stateSwitch == ServoWork_OperationEnabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_SHUTDOWN;
-                }
-                else if (gEcat->stateSwitch == ServoWork_SwitchOnDisabled)
-                {
-                    gEcat->stateExecute = ServoPhase_Hold;
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetSucc;
-                }
-                else
-                {
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetFail;
-                }
+            }
+            else if (sAxisCtx[slave].fault_retries < ETHERCAT_FAULT_RETRIES)
+            {
+                word = CONTROLWORD_COMMAND_FAULTRESET;
+                sAxisCtx[slave].fault_retries++;
+                sAxisCtx[slave].reset_wait = ETHERCAT_FAULT_RESET_WAIT_CYCLES;
+            }
+            else
+            {
+                result = InsRetFail;
             }
         }
-    }
-    else if ((status_word & STATUSWORD_MASK_STATE) == STATUSWORD_STATE_READYTOSWITCHON)
-    {
-        gServoRunning[slave].gCurStatus = ServoState_ReadyToSwitchOn; // Ready to switch On
-        
-        if(gEcat != NULL) 
+        else if ((command != NULL) &&
+                 ((command->stateSwitch != ServoWork_SwitchOnDisabled) || (command->stateExecute == ServoPhase_Hold)))
         {
-            if (gEcat->stateExecute == ServoPhase_Exec) // 状态切换
-            {
-                if (gEcat->stateSwitch == ServoWork_SwitchOnDisabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
-                }
-                else if (gEcat->stateSwitch == ServoWork_SwitchedOn)
-                {
-                    control_word = CONTROLWORD_COMMAND_SWITCHON;
-                }
-                else if (gEcat->stateSwitch == ServoWork_OperationEnabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_SWITCHON;
-                }
-                else if (gEcat->stateSwitch == ServoWork_ReadyToSwitchOn)
-                {
-                    gEcat->stateExecute = ServoPhase_Hold;
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetSucc;
-                }
-                else
-                {
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetFail;
-                }
-            }
+            result = InsRetFail;
         }
-    }
-    else if ((status_word & STATUSWORD_MASK_STATE) == STATUSWORD_STATE_SWITCHEDON)
-    {
-        gServoRunning[slave].gCurStatus = ServoState_SwitchedOn; // Switched On
-        if (gEcat != NULL)
-        {
-            if (gEcat->stateExecute == ServoPhase_Exec)
-            {
-                if (gEcat->stateSwitch == ServoWork_ReadyToSwitchOn)
-                {
-                    control_word = CONTROLWORD_COMMAND_SHUTDOWN;
-                }
-                else if (gEcat->stateSwitch == ServoWork_OperationEnabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_SWITCHON_ENABLEOPERATION;
-                }
-                else if (gEcat->stateSwitch == ServoWork_SwitchOnDisabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
-                }
-                else if (gEcat->stateSwitch == ServoWork_SwitchedOn)
-                {
-                    if(running_mode != gEcat->runningMode)
-                    {
-                        outputs[slave]->ModeofOperation = gEcat->runningMode; 
-                    }
-                    gEcat->stateExecute = ServoPhase_Hold;
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetSucc;
-                }
-                else
-                {
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetFail;
-                }
-            }
-        }
-    }
-    else if ((status_word & STATUSWORD_MASK_STATE) == STATUSWORD_STATE_OPERATIONENABLED)
-    {
-        gServoRunning[slave].gCurStatus = ServoState_OperationEnabled; // operation enabled
-        if (gEcat != NULL)
-        {
-            if(gEcat->stateExecute == ServoPhase_Exec)
-            {
-                if (gEcat->stateSwitch == ServoWork_SwitchOnDisabled)
-                {
-                    control_word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
-                }
-                else if (gEcat->stateSwitch == ServoWork_ReadyToSwitchOn)
-                {
-                    control_word = CONTROLWORD_COMMAND_SHUTDOWN;
-                }
-                else if (gEcat->stateSwitch == ServoWork_SwitchedOn)
-                {
-                    control_word = CONTROLWORD_COMMAND_DISABLEOPERATION;
-                }
-                else if (gEcat->stateSwitch == ServoWork_QuickStop)
-                {
-                    control_word = CONTROLWORD_COMMAND_QUICKSTOP;
-                }
-                else if (gEcat->stateSwitch == ServoWork_Halt)
-                {
-                    control_word = CONTROLWORD_COMMAND_HALT;
-                }
-                else if (gEcat->stateSwitch == ServoWork_OperationEnabled)
-                {
-                    if(running_mode != gEcat->runningMode)
-                    {
-                        outputs[slave]->ModeofOperation = gEcat->runningMode; 
-                    }
-                    gEcat->stateExecute = ServoPhase_Hold;
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetSucc;
-                }
-                else
-                {
-                    vPortFree(servoParams->gEcatCtrl);
-                    servoParams->gEcatCtrl = NULL;
-                    ret = InsRetFail;
-                }
-            }
-        }
-    
-        
-        // Synchronization Running Parameters    
-        if(gCtrl != NULL)
-        {
-            outputs[slave]->ProfileVelocity = gCtrl->profileSpeed;
-            outputs[slave]->TargetPostion = gCtrl->targetPosi;
-            outputs[slave]->TargetVelocity = gCtrl->targetSpeed;
-            outputs[slave]->TargetTorque = gCtrl->targetTorque;
-            outputs[slave]->CommandPolarity = gCtrl->commandPolarity;
-            
-            control_word =  control_word|(gCtrl->extraOpt&0xFFF0);
-            if(running_mode == ProfilePosition)
-            {
-                if ((status_word&STATUSWORD_MASK_SET_POINT_ACKNOWLEDGE) == 0x0000)  //可以更新目标信息
-                {
-                    control_word =  control_word|(1<< Bit_PP_NewSetPoint);
-                }
-            }
-            vPortFree(servoParams->gControl);
-            servoParams->gControl = NULL;
-        } 
-           
-        // ProfilePosition Clear Bit12 Set point acknowledge
-        if(running_mode == ProfilePosition)
-        {
-            if ((status_word&STATUSWORD_MASK_SET_POINT_ACKNOWLEDGE) == 0x1000)
-            {
-                control_word &= (~(1<<Bit_PP_NewSetPoint));
-            }
-        }  
-    }   
-    
-    // Analyze servo motor status word
-    servoParams->gExtraStatus = servomotor_statusword(running_mode,status_word);
-    
-    // Synchronization Control Command
-    EC_PRINT("the slave %d control word is 0x%02x\r\n", slave, control_word);
-    outputs[slave]->ControlWord = control_word;
-    
-    return ret;
-}
-
-/*********************************************************
-Name:	ethercat_communication
-Funtion:
-Input:
-Output:
-Date:
-Author:	ouyang
-Other:
-*********************************************************/
-int ethercat_salve_communication(void)
-{
-    int ret, cnt, j, i;
-
-    /* initialise SOEM, bind socket to ifname */
-    ret = ec_init("ethercat0");
-    if (ret == 0)
-    {
-        EC_PRINT("ec_init failed");
-        return errECAT_Init;
-    }
-
-    /* find and auto-config slaves */
-    ret = ec_config_init(FALSE);
-    if (ret == 0)
-    {
-        EC_PRINT("No slaves found!\n");
-
-        /* stop SOEM, close socket */
-        ec_close();
-        return errECAT_CFG;
-    }
-    EC_PRINT("%d slaves found and configured.\n", ec_slavecount);
-
-    /* Check network setup */
-//    ret = ethercat_network_verify();
-//    if (ret == 0)
-//    {
-//        EC_PRINT("Mismatch of network units!\n");
-//        return errECAT_Network;
-//    }
-
-    /* configure the DC parameter */
-    //ec_configdc();
-
-    /* configure the pdo map */
-    for (i = 1; i <= ec_slavecount; i++)
-    {
-        ec_slave[i].PO2SOconfig = object_dirctionary_pdo_configuration;
-    }
-
-//    /* synchronization the salver clock */
-//    for (i = 1; i <= ec_slavecount; i++)
-//    {
-//        ec_dcsync0(i, TRUE, 25000000, 0); // SYNC0 on slave 25ms
-//    }    
-    
-    /* IO mapping configuration */
-    IOmapSize = ec_config_map(&IOmap);
-    EC_PRINT("the io map size is %d!\n", IOmapSize);
-
-    /* wait for all slaves to reach SAFE_OP state */
-    ec_statecheck(0, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE);
-    for (i = 0; i <= ec_slavecount; i++)
-    {
-        cnt = 210;
-        do
-        {
-            ec_statecheck(i, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE);
-        } while (cnt-- && (ec_slave[i].state != EC_STATE_SAFE_OP));
-    }
-    if (cnt == 0)
-    {
-        EC_PRINT("Not all slaves reached safe operational state.\n");
-        return errECAT_SPState;
-    }
-
-#ifdef EC_DEBUG
-    /* Print soem information on the mapped network */
-    for (cnt = 1; cnt <= ec_slavecount; cnt++)
-    {
-        EC_PRINT("Slave: %d\t Name: %s\n Output_size: %d bits\n Input_size: %d bits\n State: %d\n Delay: %d[ns]\n Has DC: %d\n",
-                 cnt,
-                 ec_slave[cnt].name,
-                 ec_slave[cnt].Obits,
-                 ec_slave[cnt].Ibits,
-                 ec_slave[cnt].state,
-                 ec_slave[cnt].pdelay,
-                 ec_slave[cnt].hasdc);
-
-        EC_PRINT(" Configured address: %x\n", (uint32_t)ec_slave[cnt].configadr);
-        EC_PRINT(" Outputs address: %x\n", (uint32_t)ec_slave[cnt].outputs);
-        EC_PRINT(" Inputs address: %x\n", (uint32_t)ec_slave[cnt].inputs);
-
-        for (j = 0; j < ec_slave[cnt].FMMUunused; j++)
-        {
-            EC_PRINT(" FMMU %1d\n Ls:%x\t Ll:%4d\t Lsb:%d\t Leb:%d \t Ps:%x \t Psb:%d \t Ty:%x\t Act:%x\n", j,
-                     ec_slave[cnt].FMMU[j].LogStart,
-                     ec_slave[cnt].FMMU[j].LogLength,
-                     ec_slave[cnt].FMMU[j].LogStartbit,
-                     ec_slave[cnt].FMMU[j].LogEndbit,
-                     ec_slave[cnt].FMMU[j].PhysStart,
-                     ec_slave[cnt].FMMU[j].PhysStartBit,
-                     ec_slave[cnt].FMMU[j].FMMUtype,
-                     ec_slave[cnt].FMMU[j].FMMUactive);
-        }
-        EC_PRINT(" FMMUfunc 0:%d 1:%d 2:%d 3:%d\n",
-                 ec_slave[cnt].FMMU0func,
-                 ec_slave[cnt].FMMU1func,
-                 ec_slave[cnt].FMMU2func,
-                 ec_slave[cnt].FMMU3func);
-    }
-#endif
-
-    EC_PRINT("Request operational state for all slaves\n");
-
-    /* request OP state for all slaves */
-    for (i = 0; i <= ec_slavecount; i++)
-    {
-        ec_slave[i].state = EC_STATE_OPERATIONAL;
-    }
-    
-    /* send one valid process data to make outputs in slaves happy */
-    ec_send_processdata();
-    ec_receive_processdata(EC_TIMEOUTRET);
-        
-    /* request OP state for all slaves */
-    for (i = 1; i <= ec_slavecount; i++)
-    {
-        ec_writestate(i);
-    }
-    
-    /* wait for all slaves to reach OP state */
-    for (i = 1; i <= ec_slavecount; i++)
-    {
-        cnt = 210;
-        do
-        {
-            ec_send_processdata();
-            ec_receive_processdata(EC_TIMEOUTRET);
-            ec_statecheck(i, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
-        } while (cnt-- && (ec_slave[i].state != EC_STATE_OPERATIONAL));
-    }
-
-    if (cnt > 0)
-    {
-        EC_PRINT("Operational state reached for all slaves.\n");
-        return errECAT_Succ;
     }
     else
     {
-        EC_PRINT("Not all slaves reached operational state.\n");
-        return errECAT_OPState;
+        switch (state)
+        {
+            case STATUSWORD_STATE_SWITCHEDONDISABLED:
+                servoParams->gCurStatus = ServoState_SwitchOnDisabled;
+                sAxisCtx[slave].fault_retries = 0U;
+                sAxisCtx[slave].reset_wait = 0U;
+                break;
+            case STATUSWORD_STATE_READYTOSWITCHON:
+                servoParams->gCurStatus = ServoState_ReadyToSwitchOn;
+                break;
+            case STATUSWORD_STATE_SWITCHEDON:
+                servoParams->gCurStatus = ServoState_SwitchedOn;
+                break;
+            case STATUSWORD_STATE_OPERATIONENABLED:
+                servoParams->gCurStatus = ServoState_OperationEnabled;
+                break;
+            case STATUSWORD_STATE_QUICKSTOPACTIVE:
+                servoParams->gCurStatus = ServoState_Halt;
+                break;
+            default:
+                servoParams->gCurStatus = ServoState_Init;
+                break;
+        }
+
+        if ((command == NULL) && (previous_state == ServoState_OperationEnabled) &&
+            ((state != STATUSWORD_STATE_OPERATIONENABLED) || (mode != output->ModeofOperation)))
+        {
+            sAxisCtx[slave].fault_latched = 1U;
+            sMasterCtx.fault_version++;
+        }
+
+        if ((command != NULL) && (command->stateSwitch == ServoWork_SwitchOnDisabled))
+        {
+            word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+            if (state == STATUSWORD_STATE_SWITCHEDONDISABLED)
+            {
+                sAxisCtx[slave].fault_latched = 0U;
+                result = InsRetSucc;
+            }
+        }
+        else if (sAxisCtx[slave].fault_latched != 0U)
+        {
+            word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+            result = InsRetFail;
+        }
+        else if (command != NULL)
+        {
+            // 按反馈状态推进 CiA 402 使能序列。
+            switch (command->stateSwitch)
+            {
+                case ServoWork_ReadyToSwitchOn:
+                    word = CONTROLWORD_COMMAND_SHUTDOWN;
+                    if (state == STATUSWORD_STATE_READYTOSWITCHON)
+                    {
+                        result = InsRetSucc;
+                    }
+                    break;
+                case ServoWork_SwitchedOn:
+                case ServoWork_OperationEnabled:
+                    if (state == STATUSWORD_STATE_SWITCHEDONDISABLED)
+                    {
+                        word = CONTROLWORD_COMMAND_SHUTDOWN;
+                    }
+                    else if (state == STATUSWORD_STATE_READYTOSWITCHON)
+                    {
+                        word = CONTROLWORD_COMMAND_SWITCHON;
+                    }
+                    else if (state == STATUSWORD_STATE_SWITCHEDON)
+                    {
+                        word = CONTROLWORD_COMMAND_SWITCHON;
+                        if (command->runningMode == CyclicSyncPosition)
+                        {
+                            // 写模式和写使能控制字之前都使用本周期实际位置
+                            output->TargetPostion = input->PositionActualValue;
+                            motion_csp_align(input->PositionActualValue);
+                            sAxisCtx[slave].csp_aligned = (mode == CyclicSyncPosition);
+                        }
+                        if (command->runningMode != 0)
+                        {
+                            if (output->ModeofOperation != (int8_t)command->runningMode)
+                            {
+                                output->ProfileVelocity = 0U;
+                                output->TargetVelocity = 0;
+                                output->TargetTorque = 0;
+                                output->TargetPostion = input->PositionActualValue;
+                            }
+                            output->ModeofOperation = (int8_t)command->runningMode;
+                        }
+                        if (command->stateSwitch == ServoWork_SwitchedOn)
+                        {
+                            result = InsRetSucc;
+                        }
+                        else if ((mode == (int)command->runningMode) &&
+                                 (sMasterCtx.dc_locked != 0U))
+                        {
+                            word = CONTROLWORD_COMMAND_ENABLEOPERATION;
+                        }
+                    }
+                    else if (state == STATUSWORD_STATE_OPERATIONENABLED)
+                    {
+                        if ((command->stateSwitch == ServoWork_SwitchedOn) ||
+                            (mode != (int)command->runningMode))
+                        {
+                            word = CONTROLWORD_COMMAND_DISABLEOPERATION;
+                        }
+                        else
+                        {
+                            word &= (uint16_t)~CONTROLWORD_COMMAND_HALT;
+                            result = InsRetSucc;
+                        }
+                    }
+                    break;
+                case ServoWork_QuickStop:
+                    word = CONTROLWORD_COMMAND_QUICKSTOP;
+                    if (state == STATUSWORD_STATE_QUICKSTOPACTIVE)
+                    {
+                        result = InsRetSucc;
+                    }
+                    break;
+                case ServoWork_Halt:
+                    word |= CONTROLWORD_COMMAND_HALT;
+                    result = InsRetSucc;
+                    break;
+                default:
+                    word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+                    result = InsRetFail;
+                    break;
+            }
+        }
     }
+
+    // 使能且未暂停时检查 CSP 对齐，限制单周期位置增量。
+    if ((state == STATUSWORD_STATE_OPERATIONENABLED) && ((word & CONTROLWORD_MASK_ENABLE_HALT) == CONTROLWORD_COMMAND_ENABLEOPERATION) &&
+        (sAxisCtx[slave].fault_latched == 0U))
+    {
+        if ((mode == CyclicSyncPosition) && (output->ModeofOperation == CyclicSyncPosition) &&
+            (sMasterCtx.dc_locked != 0U) && (sAxisCtx[slave].csp_aligned != 0U))
+        {
+            position = output->TargetPostion;
+            motion_result = motion_csp_step(input->PositionActualValue, input->VelocityActualValue, &position);
+            if ((motion_result == 0) && (target != NULL))
+            {
+                position = target->targetPosi;
+            }
+            servoParams->gControl = NULL;
+            step = (int64_t)position - output->TargetPostion;
+            if ((motion_result < 0) || (step > (int64_t)ETHERCAT_CSP_MAX_STEP) ||
+                (step < -(int64_t)ETHERCAT_CSP_MAX_STEP))
+            {
+                sAxisCtx[slave].fault_latched = 1U;
+                sMasterCtx.fault_version++;
+                word = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+                result = InsRetFail;
+            }
+            else
+            {
+                output->TargetPostion = position;
+            }
+        }
+        else if ((mode != CyclicSyncPosition) && (mode == output->ModeofOperation))
+        {
+            if ((mode == ProfilePosition) && (sAxisCtx[slave].pp_await_ack != 0U))
+            {
+                if ((status & STATUSWORD_MASK_SET_POINT_ACKNOWLEDGE) != 0U)
+                {
+                    word &= (uint16_t)~(1U << Bit_PP_NewSetPoint);
+                    sAxisCtx[slave].pp_await_ack = 0U;
+                }
+            }
+            else if ((target != NULL) && ((mode != ProfilePosition) ||
+                     ((status & STATUSWORD_MASK_SET_POINT_ACKNOWLEDGE) == 0U)))
+            {
+                output->ProfileVelocity = (target->profileSpeed > 0) ? (uint32_t)target->profileSpeed : 0U;
+                output->TargetPostion = target->targetPosi;
+                output->TargetVelocity = target->targetSpeed;
+                output->TargetTorque = (int16_t)target->targetTorque;
+                if (mode == ProfilePosition)
+                {
+                    word = (uint16_t)((word & CONTROLWORD_MASK_STATE_COMMAND) | (target->extraOpt & CONTROLWORD_MASK_PP_OPTIONS) |
+                                      (1U << Bit_PP_NewSetPoint));
+                    sAxisCtx[slave].pp_await_ack = 1U;
+                }
+                servoParams->gControl = NULL;
+            }
+        }
+    }
+
+    if ((sAxisCtx[slave].fault_latched != 0U) ||
+        ((state == STATUSWORD_STATE_OPERATIONENABLED) && ((word & CONTROLWORD_MASK_ENABLE_HALT) != CONTROLWORD_COMMAND_ENABLEOPERATION)))
+    {
+        motion_csp_stop();
+        sAxisCtx[slave].csp_aligned = 0U;
+        sAxisCtx[slave].pp_await_ack = 0U;
+        if ((sAxisCtx[slave].fault_latched != 0U) || (command == NULL) ||
+            (command->stateSwitch != ServoWork_OperationEnabled))
+        {
+            servoParams->gControl = NULL;
+        }
+    }
+    if (result != InsRetPending)
+    {
+        servoParams->gEcatCtrl = NULL;
+    }
+    output->ControlWord = word;
+    return result;
+}
+
+/*********************************************************
+Name:    ethercat_dc_readback
+Funtion: 核对同步类型、周期及安川插补周期
+Input:   slave 从站地址
+Output:  配置是否有效
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static int ethercat_dc_readback(uint16_t slave)
+{
+    uint16_t index, sync_type;
+    uint32_t period, shift;
+    uint8_t time_units;
+    int8_t exponent;
+    int size;
+
+    for (index = 0x1C32U; index <= 0x1C33U; index++)
+    {
+        size = sizeof(sync_type);
+        if ((ec_SDOread(slave, index, 1U, FALSE, &size, &sync_type, EC_TIMEOUTRXM) <= 0) ||
+            (size != (int)sizeof(sync_type)) || (sync_type != 2U))
+        {
+            printf("EtherCAT slave %u %04x:01 is not DC Sync0\n", (unsigned)slave, (unsigned)index);
+            return false;
+        }
+        size = sizeof(period);
+        if ((ec_SDOread(slave, index, 2U, FALSE, &size, &period, EC_TIMEOUTRXM) <= 0) ||
+            (size != (int)sizeof(period)) || (period != ETHERCAT_DC_CYCLE_NS))
+        {
+            printf("EtherCAT slave %u %04x:02 is not 1 ms\n", (unsigned)slave, (unsigned)index);
+            return false;
+        }
+    }
+
+    if (strncmp(ec_slave[slave].name, "SGDXS-", 6U) == 0)
+    {
+        size = sizeof(time_units);
+        if ((ec_SDOread(slave, 0x60C2U, 1U, FALSE, &size, &time_units, EC_TIMEOUTRXM) <= 0) ||
+            (size != (int)sizeof(time_units)))
+        {
+            return false;
+        }
+        size = sizeof(exponent);
+        if ((ec_SDOread(slave, 0x60C2U, 2U, FALSE, &size, &exponent, EC_TIMEOUTRXM) <= 0) ||
+            (size != (int)sizeof(exponent)) ||
+            !(((time_units == 1U) && (exponent == -3)) || ((time_units == 10U) && (exponent == -4)) ||
+              ((time_units == 100U) && (exponent == -5))))
+        {
+            printf("EtherCAT slave %u 60C2 effective period is not 1 ms\n", (unsigned)slave);
+            return false;
+        }
+
+        for (index = 0x1C32U; index <= 0x1C33U; index++)
+        {
+            size = sizeof(shift);
+            if ((ec_SDOread(slave, index, 3U, FALSE, &size, &shift, EC_TIMEOUTRXM) <= 0) ||
+                (size != (int)sizeof(shift)))
+            {
+                printf("EtherCAT slave %u cannot verify %04x:03\n", (unsigned)slave, (unsigned)index);
+                return false;
+            }
+            if (shift != ETHERCAT_DC_SM_SHIFT_NS)
+            {
+                printf("EtherCAT slave %u %04x:03 using drive shift %lu ns\n", (unsigned)slave,
+                       (unsigned)index, (unsigned long)shift);
+            }
+            // 发包相位在前一个 SYNC0 后 800us，确认输入锁存和复制完成
+            if ((index == 0x1C33U) &&
+                (shift > ETHERCAT_DC_CYCLE_NS + ETHERCAT_DC_TX_PHASE_NS - ETHERCAT_DC_SYNC0_SHIFT_NS -
+                         ETHERCAT_DC_COPY_TIME_NS - ETHERCAT_DC_RX_MARGIN_NS))
+            {
+                printf("EtherCAT slave %u input shift exceeds receive phase margin\n", (unsigned)slave);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*********************************************************
+Name:    ethercat_salve_communication
+Funtion: 配置过程映射、分布时钟并进入 OP
+Input:   无
+Output:  EtherCAT 初始化结果
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+int ethercat_salve_communication(void)
+{
+    int slave, attempt;
+
+    if (ec_init("ethercat0") == 0)
+    {
+        return errECAT_Init;
+    }
+    if (ec_config_init(FALSE) <= 0)
+    {
+        return errECAT_CFG;
+    }
+    if (!ethercat_network_verify())
+    {
+        return errECAT_Network;
+    }
+
+    for (slave = 1; slave <= ec_slavecount; slave++)
+    {
+        ec_slave[slave].PO2SOconfig = object_dirctionary_pdo_configuration;
+    }
+    IOmapSize = ec_config_map(IOmap);
+    for (slave = 1; slave <= ec_slavecount; slave++)
+    {
+        if ((IOmapSize <= 0) || ((size_t)IOmapSize > sizeof(IOmap)) ||
+            (sAxisCtx[slave - 1].pdo_configured == 0U) ||
+            (ec_slave[slave].Obits != sizeof(PDO_Output) * 8U) ||
+            (ec_slave[slave].Ibits != sizeof(PDO_Input) * 8U) ||
+            (ec_slave[slave].Ostartbit != 0U) || (ec_slave[slave].Istartbit != 0U))
+        {
+            printf("EtherCAT slave %d invalid PDO layout (%u/%u bits)\n", slave,
+                   (unsigned)ec_slave[slave].Obits, (unsigned)ec_slave[slave].Ibits);
+            return errECAT_CFG;
+        }
+    }
+
+    if (!ec_configdc())
+    {
+        return errECAT_CFG;
+    }
+    for (slave = 1; slave <= ec_slavecount; slave++)
+    {
+        if (!ec_slave[slave].hasdc)
+        {
+            return errECAT_CFG;
+        }
+        ec_dcsync0((uint16_t)slave, TRUE, ETHERCAT_DC_CYCLE_NS, ETHERCAT_DC_SYNC0_SHIFT_NS);
+    }
+    if (ec_statecheck(0U, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE) != EC_STATE_SAFE_OP)
+    {
+        return errECAT_SPState;
+    }
+    for (slave = 1; slave <= ec_slavecount; slave++)
+    {
+        if (!ethercat_dc_readback((uint16_t)slave))
+        {
+            return errECAT_CFG;
+        }
+        outputs[slave - 1] = (PDO_Output *)ec_slave[slave].outputs;
+        inputs[slave - 1] = (PDO_Input *)ec_slave[slave].inputs;
+        memset(outputs[slave - 1], 0, sizeof(PDO_Output));
+    }
+
+    ec_send_processdata();
+    ec_receive_processdata(EC_TIMEOUTRET);
+    ec_slave[0].state = EC_STATE_OPERATIONAL;
+    ec_writestate(0U);
+    for (attempt = 0; attempt < 200; attempt++)
+    {
+        ec_send_processdata();
+        ec_receive_processdata(EC_TIMEOUTRET);
+        if (ec_statecheck(0U, EC_STATE_OPERATIONAL, EC_TIMEOUTRET) == EC_STATE_OPERATIONAL)
+        {
+            sMasterCtx.expected_wkc = ec_group[0].outputsWKC * 2 + ec_group[0].inputsWKC;
+            return errECAT_Succ;
+        }
+        vTaskDelay(1U);
+    }
+    return errECAT_OPState;
 }
 
 /* USER CODE END 1 */
 
 /* USER CODE BEGIN 2 */
 /*********************************************************
-Name:	ethercat_control_process
-Funtion:
-Input:
-Output:
-Date:
-Author:	ouyang
-Other:
+Name:    ethercat_publish_state
+Funtion: 向运动任务发布网络状态
+Input:   state 网络状态
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
 *********************************************************/
-int ethercat_control_process(void *pvParameters)
+static BaseType_t ethercat_publish_state(eEcatMsg state)
 {
-    int ret, i;    
-    uint16_t opt;   
-    eEcatMsg ecat_msg;
+    uint8_t message = (uint8_t)state;
+
+    return xQueueSend(qMsgEcatState, &message, 0U);
+}
+
+/*********************************************************
+Name:    ethercat_control_process
+Funtion: 初始化主站并桥接非实时命令
+Input:   pvParameters FreeRTOS 任务参数
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+void ethercat_control_process(void *pvParameters)
+{
     struct ServoRegister reg;
-    struct ServoEcatCtrl *ctrl;
-    struct ServoRunningTarget *run;
+    struct ServoMessage result = {0};
+    uint32_t result_seen = 0U, fault_seen = 0U, version;
+    uint8_t started = 0U, result_pending = 0U;
+    int slave, init_result;
 
-    qMsgEcatState = xQueueCreate(3, sizeof(uint8_t));
-    
-    qMsgServoReg = xQueueCreate(1, sizeof(struct ServoRegister *));
-    qMsgServoInfo = xQueueCreate(3, sizeof(struct ServoMessage ));
-
-    ctrl = pvPortMalloc(sizeof(struct ServoEcatCtrl));
-    memset(ctrl,0,sizeof(struct ServoEcatCtrl));
-    run = pvPortMalloc(sizeof(struct ServoRunningTarget));
-    memset(run,0,sizeof(struct ServoRunningTarget));
-
-    for (i = 0; i < ALL_OF_SLAVES; i++)
+    (void)pvParameters;
+    qMsgEcatState = xQueueCreate(4, sizeof(uint8_t));
+    qMsgServoReg = xQueueCreate(1, sizeof(struct ServoRegister));
+    qMsgServoInfo = xQueueCreate(3, sizeof(struct ServoMessage));
+    configASSERT(qMsgEcatState && qMsgServoReg && qMsgServoInfo);
+    for (slave = 0; slave < ALL_OF_SLAVES; slave++)
     {
-        qMsgRunningCtrl[i] = xQueueCreate(1, sizeof(struct ServoEcatCtrl));
-        qMsgRunningData[i] = xQueueCreate(1, sizeof(struct ServoRunningTarget));
+        qMsgRunningCtrl[slave] = xQueueCreate(1, sizeof(struct ServoEcatCtrl));
+        qMsgRunningData[slave] = xQueueCreate(1, sizeof(struct ServoRunningTarget));
+        configASSERT(qMsgRunningCtrl[slave] && qMsgRunningData[slave]);
     }
 
-    ecat_msg = EcatInit; // 启动运行
-    xQueueSend(qMsgEcatState, &ecat_msg, 1);
-
-    // ethercat hardware configure
+    ethercat_publish_state(EcatInit);
     HAL_TIM_Base_Start(&htim12);
     HAL_TIM_Base_Start(&htim5);
     EtherCat_Initial();
-
-    ret = ethercat_salve_communication();
-    if (ret != errECAT_Succ)
+    init_result = ethercat_salve_communication();
+    if (init_result != errECAT_Succ)
     {
-        ec_readstate();
-        for (i = 1; i <= ec_slavecount; i++)
+        printf("EtherCAT initialization failed: %d\n", init_result);
+        ethercat_publish_state(EcatNetFail);
+        vTaskDelete(NULL);
+        return;
+    }
+    ethercat_publish_state(EcatNetSucc);
+    ethercat_publish_state(EcatParamsCfgSucc);
+    if ((xTaskCreate(ethrecat_status_process, "ecat_status", High_STK_SIZE, NULL,
+                     Low_PRIO, &Ethercat_Status_Handler) != pdPASS) ||
+        (xTaskCreate(ethercat_pdo_process, "ecat_pdo", High_STK_SIZE, NULL,
+                     Highest_PRIO, &Ethercat_Process_Handler) != pdPASS))
+    {
+        if (Ethercat_Status_Handler != NULL)
         {
-            if (ec_slave[i].state != EC_STATE_OPERATIONAL)
-            {
-                printf("Slave : %d\n State = 0x%04x\n StatusCode = 0x%04x\n Code = %s\n", i,
-                            ec_slave[i].state,
-                            ec_slave[i].ALstatuscode,
-                            ec_ALstatuscode2string(ec_slave[i].ALstatuscode));
-            }
+            vTaskDelete(Ethercat_Status_Handler);
         }
+        ethercat_publish_state(EcatStartFail);
+        vTaskDelete(NULL);
+        return;
+    }
+    ethercat_timer_start();
 
-        ecat_msg = EcatNetFail; // ecat 启动失败
-        xQueueSend(qMsgEcatState, &ecat_msg, 1);
-        while (1)
-            ; // 待处理通讯问题
-    }
-    else
-    {
-        ecat_msg = EcatNetSucc; // ecat 启动成功
-        xQueueSend(qMsgEcatState, &ecat_msg, 1);
-    }
-
-    for (i = 0; i < ec_slavecount; i++)
-    {
-        outputs[i] = (PDO_Output *)ec_slave[i + 1].outputs;
-        inputs[i] = (PDO_Input *)ec_slave[i + 1].inputs;
-
-        gServoRunning[i].gCurStatus = ServoState_Init;
-    }
-
-    /* servo motor control parameter congfigure */
-    for (i = 1; i <= ec_slavecount; i++)
-    {
-        ethercat_user_parameter_configuration(i);
-    }
-    
-    ecat_msg = EcatParamsCfgSucc;
-    xQueueSend(qMsgEcatState, &ecat_msg, 1);
-    
-    /* create ethercat status check task  */
-//    xTaskCreate((TaskFunction_t)ethrecat_status_process,(char *)"ecat_status",(uint16_t)High_STK_SIZE,
-//                (void *)NULL,(UBaseType_t)Low_PRIO,(TaskHandle_t *)&Ethercat_Status_Handler);
-
-    ret = xTaskCreate((TaskFunction_t)ethercat_pdo_process, (char *)"ecat_pdo", (uint16_t)High_STK_SIZE,
-                (void *)NULL, (UBaseType_t)Highest_PRIO, (TaskHandle_t *)&Ethercat_Status_Handler);
-    if(ret == pdPASS)
-    {
-        ecat_msg = EcatStartSucc;
-        xQueueSend(qMsgEcatState, &ecat_msg, 1);        
-    }
-    else
-    {
-        ecat_msg = EcatStartFail;
-        xQueueSend(qMsgEcatState, &ecat_msg, 1);  
-    }
-    
     while (1)
     {
-        /* 参数设置项 */
-        if (xQueueReceive(qMsgServoReg, &reg, 1) == pdTRUE)
+        if ((sMasterCtx.dc_locked != 0U) && (started == 0U))
         {
-            ret = object_dirctionary_write(&reg);
-            if (ret > 0)
-            {
-                ecat_msg = EcatParamsCfgSucc;
-                xQueueSend(qMsgEcatState, &ecat_msg, 1);
-            }
-            else
-            {
-                ecat_msg = EcatParamsCfgFail;
-                xQueueSend(qMsgEcatState, &ecat_msg, 1);
-            }
-            memset(&reg, 0 , sizeof(struct ServoRegister));
+            started = (ethercat_publish_state(EcatStartSucc) == pdTRUE);
         }
-
-        /* 状态控制项 */
-        for (i = 0; i < ALL_OF_SLAVES; i++)
+        if (fault_seen != sMasterCtx.fault_version)
         {
-            /* echercat state switch configure */
-            if (xQueueReceive(qMsgRunningCtrl[i], ctrl, 0) == pdTRUE)
+            if (sMasterCtx.dc_locked == 0U)
             {
-                if (gServoRunning[i].gEcatCtrl != NULL)
-                {
-                    vPortFree(gServoRunning[i].gEcatCtrl);
-                }
-                gServoRunning[i].gEcatCtrl = ctrl;  // 替换新的控制字code
-
-                ctrl = pvPortMalloc(sizeof(struct ServoEcatCtrl));
-                memset(ctrl,0,sizeof(struct ServoEcatCtrl));
+                started = 0U;
             }
-            
-            /* servo motion parameter update */
-            if (xQueueReceive(qMsgRunningData[i], run, 0) == pdTRUE)
+            version = sMasterCtx.fault_version;
+            if (ethercat_publish_state(EcatRunningFail) == pdTRUE)
             {
-                if (gServoRunning[i].gControl != NULL)
-                {
-                    if (gServoRunning[i].gNext != NULL)
-                    {
-                        vPortFree(gServoRunning[i].gNext);
-                    }
-                    gServoRunning[i].gNext = run;
-                }
-                else
-                {
-                    gServoRunning[i].gControl = run;
-                }
-                
-                run = pvPortMalloc(sizeof(struct ServoRunningTarget));
-                memset(run, 0, sizeof(struct ServoRunningTarget));
+                fault_seen = version;
             }
         }
+        if ((result_pending == 0U) && (result_seen != sMasterCtx.result_version))
+        {
+            taskENTER_CRITICAL();
+            result = sMasterCtx.result;
+            result_seen = sMasterCtx.result_version;
+            taskEXIT_CRITICAL();
+            result_pending = 1U;
+        }
+        if ((result_pending != 0U) && (xQueueSend(qMsgServoInfo, &result, 0U) == pdTRUE))
+        {
+            result_pending = 0U;
+        }
+        if (sMasterCtx.bus == EthercatBus_Service)
+        {
+            if ((xQueueReceive(qMsgServoReg, &reg, 0U) == pdTRUE) && !object_dirctionary_write(&reg))
+            {
+                printf("EtherCAT manual SDO failed at %04x:%02x\n",
+                       (unsigned)reg.main_addr, (unsigned)reg.sub_addr);
+            }
+            sMasterCtx.epoch++;
+            __DMB();
+            sMasterCtx.bus = EthercatBus_Cyclic;
+        }
+        else if ((sMasterCtx.can_service != 0U) && (sMasterCtx.bus == EthercatBus_Cyclic) &&
+                 (uxQueueMessagesWaiting(qMsgServoReg) != 0U))
+        {
+            // 请求只可从周期态发出，避免覆盖实时任务刚发布的恢复请求
+            taskENTER_CRITICAL();
+            if (sMasterCtx.bus == EthercatBus_Cyclic)
+            {
+                sMasterCtx.bus = EthercatBus_ServiceRequested;
+            }
+            taskEXIT_CRITICAL();
+        }
 
-        vTaskDelay(10);
+        for (slave = 0; slave < ALL_OF_SLAVES; slave++)
+        {
+            version = sAxisCtx[slave].ctrl_version + 1U;
+            if (xQueueReceive(qMsgRunningCtrl[slave], &sAxisCtx[slave].ctrl_slots[version & 1U], 0U) == pdTRUE)
+            {
+                sAxisCtx[slave].ctrl_target_version[version & 1U] = sAxisCtx[slave].target_version;
+                // 单核单生产者先写备用槽；高优先级 PDO 每周期最多采纳一次。
+                __DMB();
+                sAxisCtx[slave].ctrl_version = version;
+            }
+            version = sAxisCtx[slave].target_version + 1U;
+            if (xQueueReceive(qMsgRunningData[slave], &sAxisCtx[slave].target_slots[version & 1U], 0U) == pdTRUE)
+            {
+                // 单核单生产者先写备用槽；高优先级 PDO 每周期最多采纳一次。
+                __DMB();
+                sAxisCtx[slave].target_version = version;
+            }
+        }
+        vTaskDelay(1U);
     }
 }
 
 /*********************************************************
-Name:	ethercat_pdo_process
-Funtion:
-Input:
-Output:
-Date:
-Author:	ouyang
-Other:
+Name:    ethercat_dc_adjust
+Funtion: 根据参考时钟更新主站周期
+Input:   dc_time 参考时钟，integral 积分项
+Output:  折返后的相位误差
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static int32_t ethercat_dc_adjust(int64_t dc_time, int32_t *integral)
+{
+    const int32_t cycle = (int32_t)ETHERCAT_DC_CYCLE_NS;
+    const int32_t limit = (int32_t)(ETHERCAT_TIM_COUNTER_HZ / 1000U / ETHERCAT_DC_ARR_LIMIT_DIV);
+    int32_t phase = (int32_t)(dc_time % cycle) - ETHERCAT_DC_TX_PHASE_NS;
+    int32_t adjust;
+
+    if (phase > cycle / 2)
+    {
+        phase -= cycle;
+    }
+    else if (phase < -cycle / 2)
+    {
+        phase += cycle;
+    }
+    // 每 1 ms 采样一次：比例取相差的 1/5，积分取累计相差的 1/200。
+    // 两项独立由 ns 换算为 tick，先以有符号 64 位相乘，再截断。
+    adjust = (int32_t)(-(int64_t)phase * ETHERCAT_TIM_COUNTER_HZ /
+                       (ETHERCAT_NS_PER_SECOND * ETHERCAT_DC_KP_DIV) -
+                       (int64_t)*integral * ETHERCAT_TIM_COUNTER_HZ /
+                       (ETHERCAT_NS_PER_SECOND * ETHERCAT_DC_KI_DIV));
+    if ((adjust > limit) || (adjust < -limit))
+    {
+        sMasterCtx.diag.dc_arr_clamps++;
+        adjust = (adjust > 0) ? limit : -limit;
+    }
+    else
+    {
+        *integral += phase;
+        if (*integral > ETHERCAT_DC_INTEGRAL_LIMIT_NS)
+        {
+            *integral = ETHERCAT_DC_INTEGRAL_LIMIT_NS;
+        }
+        else if (*integral < -ETHERCAT_DC_INTEGRAL_LIMIT_NS)
+        {
+            *integral = -ETHERCAT_DC_INTEGRAL_LIMIT_NS;
+        }
+    }
+    sMasterCtx.diag.dc_arr_adjust = adjust;
+    ethercat_timer_adjust(adjust);
+    return phase;
+}
+
+/*********************************************************
+Name:    ethercat_pdo_stop
+Funtion: 冻结位置并锁存停机，等待总线恢复
+Input:   无
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static void ethercat_pdo_stop(void)
+{
+    int slave;
+
+    motion_csp_stop();
+    for (slave = 0; slave < ALL_OF_SLAVES; slave++)
+    {
+        outputs[slave]->ControlWord = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+        gServoRunning[slave].gEcatCtrl = NULL;
+        gServoRunning[slave].gControl = NULL;
+        sAxisCtx[slave].ctrl_seen = sAxisCtx[slave].ctrl_version;
+        sAxisCtx[slave].target_seen = sAxisCtx[slave].target_version;
+        sAxisCtx[slave].fault_latched = 1U;
+        sAxisCtx[slave].csp_aligned = 0U;
+        sAxisCtx[slave].pp_await_ack = 0U;
+    }
+    sMasterCtx.dc_locked = 0U;
+    sMasterCtx.can_service = 0U;
+    sMasterCtx.fault_version++;
+    sMasterCtx.bus = EthercatBus_StopPending;
+}
+
+/*********************************************************
+Name:    ethercat_pdo_axis
+Funtion: 读取轴指令快照并发布状态机结果
+Input:   slave 应用层从站索引
+Output:  轴已失能并允许维护
+Date:    2026-12-05
+Author:  Codex
+Other:   无
+*********************************************************/
+static uint8_t ethercat_pdo_axis(int slave)
+{
+    uint32_t version = sAxisCtx[slave].ctrl_version;
+    ServoRunning *servo = &gServoRunning[slave];
+    uint8_t result;
+
+    if (sAxisCtx[slave].ctrl_seen != version)
+    {
+        sAxisCtx[slave].ctrl_seen = version;
+        // 单核单生产者先写备用槽；高优先级 PDO 每周期最多采纳一次。
+        __DMB();
+        sAxisCtx[slave].ctrl_active = sAxisCtx[slave].ctrl_slots[version & 1U];
+        servo->gEcatCtrl = &sAxisCtx[slave].ctrl_active;
+        if ((sAxisCtx[slave].ctrl_active.stateSwitch != ServoWork_OperationEnabled) ||
+            ((int)sAxisCtx[slave].ctrl_active.runningMode != inputs[slave]->ModeOfOperationDisplay))
+        {
+            servo->gControl = NULL;
+            sAxisCtx[slave].target_seen = sAxisCtx[slave].ctrl_target_version[version & 1U];
+        }
+    }
+    version = sAxisCtx[slave].target_version;
+    if (sAxisCtx[slave].target_seen != version)
+    {
+        sAxisCtx[slave].target_seen = version;
+        // 单核单生产者先写备用槽；高优先级 PDO 每周期最多采纳一次。
+        __DMB();
+        sAxisCtx[slave].target_active = sAxisCtx[slave].target_slots[version & 1U];
+        servo->gControl = &sAxisCtx[slave].target_active;
+    }
+
+    result = servomotor_control(slave, servo);
+    if (result != InsRetPending)
+    {
+        sMasterCtx.result.id = (eServoMotor_Name)slave;
+        sMasterCtx.result.ins = InsServoCtrl;
+        sMasterCtx.result.type = MsgServo;
+        sMasterCtx.result.state = servo->gCurStatus;
+        sMasterCtx.result.error = (uint8_t)(inputs[slave]->ErrorCode != 0U);
+        sMasterCtx.result.ret = result;
+        __DMB();
+        sMasterCtx.result_version++;
+    }
+    return (servo->gCurStatus == ServoState_SwitchOnDisabled) && (servo->gEcatCtrl == NULL);
+}
+
+/*********************************************************
+Name:    ethercat_pdo_process
+Funtion: 执行硬件定时的 PDO 和 CSP 周期
+Input:   pvParameters FreeRTOS 任务参数
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
 *********************************************************/
 void ethercat_pdo_process(void *pvParameters)
 {
-    int ret, i;
-    struct ServoMessage msg = {0};  
-    eServoExtraStates result;
-    
+    uint32_t frames, rx_budget, notifications, cycle_sequence;
+    uint32_t epoch = 0U, al_poll = 0U, warmup_cycles = 0U;
+    uint32_t dc_good = 0U, dc_bad = 0U;
+    uint16_t al_state;
+    int32_t phase, integral = 0;
+    int64_t last_dc_time = 0;
+    int slave, receive_ok, al_slave = 1;
+    uint32_t late_cycles = 0U;
+    uint8_t poll_state, all_disabled, op_lost, phase_seen = 0U;
+
+    (void)pvParameters;
     while (1)
     {
-        /* ethercat process */
-        ec_send_processdata();
-        ec_receive_processdata(EC_TIMEOUTRET3);
-        for (i = 0; i < ALL_OF_SLAVES; i++)
+        notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if ((sMasterCtx.bus == EthercatBus_Service) || (sMasterCtx.bus == EthercatBus_Recovery))
         {
-            vTaskSuspendAll();
-            ret = servomotor_control(i, &gServoRunning[i]);
-            xTaskResumeAll();
-            if(ret != InsRetPending)
+            continue;
+        }
+
+        // 先发送上一周期目标，再按剩余预算接收反馈。
+        cycle_sequence = gEthercatTimerSequence;
+        ec_send_processdata();
+        poll_state = (++al_poll >= ETHERCAT_AL_POLL_CYCLES);
+        frames = ecx_context.idxstack->pushed;
+        rx_budget = ETHERCAT_PDO_RX_BUDGET_US - (poll_state ? ETHERCAT_AL_BUDGET_US : 0U);
+        sMasterCtx.diag.wkc = ec_receive_processdata((int)(rx_budget / ((frames > 0U) ? frames : 1U)));
+        if (sMasterCtx.bus == EthercatBus_StopPending)
+        {
+            // 停机 PDO 已尝试发送，将 SOEM 所有权移交给状态任务
+            __DMB();
+            sMasterCtx.bus = EthercatBus_Recovery;
+            continue;
+        }
+
+        if (epoch != sMasterCtx.epoch)
+        {
+            epoch = sMasterCtx.epoch;
+            last_dc_time = 0;
+            warmup_cycles = 0U;
+            late_cycles = 0U;
+            al_slave = 1;
+            dc_good = 0U;
+            dc_bad = 0U;
+            integral = 0;
+            sMasterCtx.dc_locked = 0U;
+            sMasterCtx.diag.wkc_loss = 0U;
+            phase_seen = 0U;
+            sMasterCtx.diag.dc_phase_min = 0;
+            sMasterCtx.diag.dc_phase_max = 0;
+            for (slave = 0; slave < ALL_OF_SLAVES; slave++)
             {
-                msg.ins = InsServoCtrl;
-                msg.ret = ret;
-                msg.id = i;
-                msg.type = MsgServo;
-                msg.state = gServoRunning[i].gCurStatus;
-                xQueueSend(qMsgServoInfo, &msg, 1); 
+                sAxisCtx[slave].ctrl_seen = sAxisCtx[slave].ctrl_version;
+                sAxisCtx[slave].target_seen = sAxisCtx[slave].target_version;
             }
         }
-        vTaskDelay(20);
+
+        receive_ok = sMasterCtx.diag.wkc >= sMasterCtx.expected_wkc;
+        if (receive_ok)
+        {
+            sMasterCtx.diag.wkc_loss = 0U;
+        }
+        else
+        {
+            sMasterCtx.diag.wkc_loss++;
+        }
+        // 只用新鲜 DC 样本更新锁相环。
+        phase = ETHERCAT_DC_LOCK_ERROR_NS + 1;
+        if (receive_ok && (ec_DCtime != last_dc_time))
+        {
+            last_dc_time = ec_DCtime;
+            phase = ethercat_dc_adjust(last_dc_time, &integral);
+            if ((phase_seen == 0U) || (phase < sMasterCtx.diag.dc_phase_min))
+            {
+                sMasterCtx.diag.dc_phase_min = phase;
+            }
+            if ((phase_seen == 0U) || (phase > sMasterCtx.diag.dc_phase_max))
+            {
+                sMasterCtx.diag.dc_phase_max = phase;
+            }
+            phase_seen = 1U;
+        }
+        if ((phase >= -ETHERCAT_DC_LOCK_ERROR_NS) && (phase <= ETHERCAT_DC_LOCK_ERROR_NS) &&
+            (notifications == 1U))
+        {
+            dc_bad = 0U;
+            if ((dc_good < ETHERCAT_DC_LOCK_CYCLES) && (++dc_good == ETHERCAT_DC_LOCK_CYCLES))
+            {
+                sMasterCtx.dc_locked = 1U;
+            }
+        }
+        else
+        {
+            dc_good = 0U;
+            if (dc_bad < ETHERCAT_DC_BAD_CYCLES)
+            {
+                dc_bad++;
+            }
+        }
+
+        op_lost = 0U;
+        if (poll_state)
+        {
+            al_poll = 0U;
+            // 每个轮询窗口只读一个站，保持固定报文预算。
+            al_state = 0U;
+            op_lost = (ec_FPRD(ec_slave[al_slave].configadr, ECT_REG_ALSTAT, sizeof(al_state),
+                              &al_state, ETHERCAT_AL_BUDGET_US) > 0) &&
+                      ((etohs(al_state) & ETHERCAT_AL_STATE_MASK) != EC_STATE_OPERATIONAL);
+            al_slave = (al_slave < ec_slavecount) ? al_slave + 1 : 1;
+        }
+        if (notifications > 1U)
+        {
+            late_cycles++;
+            sMasterCtx.diag.missed_cycles += notifications - 1U;
+        }
+        if (sMasterCtx.dc_locked == 0U)
+        {
+            warmup_cycles++;
+        }
+        // 总线、锁相或实时期限失效时冻结运动。
+        if (op_lost || (warmup_cycles >= ETHERCAT_DC_WARMUP_CYCLES) || (sMasterCtx.diag.wkc_loss >= ETHERCAT_WKC_BAD_CYCLES) ||
+            ((sMasterCtx.dc_locked != 0U) && (dc_bad >= ETHERCAT_DC_BAD_CYCLES)) ||
+            (late_cycles >= ETHERCAT_MISSED_CYCLE_LIMIT))
+        {
+            ethercat_pdo_stop();
+            continue;
+        }
+        all_disabled = 0U;
+        if (receive_ok)
+        {
+            all_disabled = 1U;
+            for (slave = 0; slave < ALL_OF_SLAVES; slave++)
+            {
+                all_disabled &= ethercat_pdo_axis(slave);
+            }
+        }
+        if (cycle_sequence != gEthercatTimerSequence)
+        {
+            sMasterCtx.diag.missed_cycles++;
+            // 同一轮既有积压又越期时，连续异常计数只增加一次。
+            if (notifications == 1U)
+            {
+                late_cycles++;
+            }
+            if (late_cycles >= ETHERCAT_MISSED_CYCLE_LIMIT)
+            {
+                ethercat_pdo_stop();
+                continue;
+            }
+        }
+        else if (notifications == 1U)
+        {
+            late_cycles = 0U;
+        }
+        sMasterCtx.can_service = all_disabled;
+        if ((all_disabled != 0U) && (sMasterCtx.bus == EthercatBus_ServiceRequested))
+        {
+            sMasterCtx.dc_locked = 0U;
+            __DMB();
+            sMasterCtx.bus = EthercatBus_Service;
+        }
     }
 }
 
 /*********************************************************
-Name:	ethrecat_status_process
-Funtion:
-Input:
-Output:
-Date:
-Author:	ouyang
-Other:
+Name:    ethrecat_status_process
+Funtion: 在周期任务交出总线后诊断并恢复
+Input:   pvParameters FreeRTOS 任务参数
+Output:  无
+Date:    2026-12-05
+Author:  Codex
+Other:   无
 *********************************************************/
 void ethrecat_status_process(void *pvParameters)
 {
-    int slave;
-    uint8_t currentgroup = 0;
-    uint8_t wkc, expectedWKC;
-    int inOP;
+    int slave, result;
 
-    inOP = true;
-
+    (void)pvParameters;
     while (1)
     {
-        if (inOP && ((wkc < expectedWKC) || ec_group[currentgroup].docheckstate))
+        if (sMasterCtx.bus == EthercatBus_Recovery)
         {
-            /* one ore more slaves are not responding */
-            ec_group[currentgroup].docheckstate = false;
+            ethercat_timer_stop();
             ec_readstate();
             for (slave = 1; slave <= ec_slavecount; slave++)
             {
-                if ((ec_slave[slave].group == currentgroup) && (ec_slave[slave].state != EC_STATE_OPERATIONAL))
-                {
-                    ec_group[currentgroup].docheckstate = true;
-                    if (ec_slave[slave].state == (EC_STATE_SAFE_OP + EC_STATE_ERROR))
-                    {
-                        printf("slave %d is in SAFE_OP + ERROR, attempting ack.\n", slave);
-
-                        ec_slave[slave].state = (EC_STATE_SAFE_OP + EC_STATE_ACK);
-                        
-                        ec_writestate(slave);
-                    }
-                    else if (ec_slave[slave].state == EC_STATE_SAFE_OP)
-                    {
-                        printf("slave %d is in SAFE_OP, change to OPERATIONAL.\n", slave);
-
-                        ec_slave[slave].state = EC_STATE_OPERATIONAL;
-                        
-                        ec_writestate(slave);
-                    }
-                    else if (ec_slave[slave].state > EC_STATE_NONE)
-                    {
-                        if (ec_reconfig_slave(slave, EC_TIMEOUTRET))
-                        {
-                            ec_slave[slave].islost = false;
-                            printf("slave %d reconfigured\n", slave);
-                        }
-                    }
-                    else if (!ec_slave[slave].islost)
-                    {
-                        /* re-check state */
-                        ec_statecheck(slave, EC_STATE_OPERATIONAL, EC_TIMEOUTRET);
-                        
-                        if (ec_slave[slave].state == EC_STATE_NONE)
-                        {
-                            ec_slave[slave].islost = true;
-                            printf("slave %d lost\n", slave);
-                        }
-                    }
-                }
-
-                /* slave lost measure */
-                if (ec_slave[slave].islost)
-                {
-                    if (ec_slave[slave].state == EC_STATE_NONE)
-                    {
-                        if (ec_recover_slave(slave, EC_TIMEOUTRET))
-                        {
-                            ec_slave[slave].islost = false;
-                            printf("slave %d recovered\n", slave);
-                        }
-                    }
-                    else
-                    {
-                        ec_slave[slave].islost = false;
-                        printf("slave %d found\n", slave);
-                    }
-                }
+                printf("EtherCAT slave %d state=%04x AL=%04x %s WKC=%d/%d\n", slave,
+                       (unsigned)ec_slave[slave].state, (unsigned)ec_slave[slave].ALstatuscode,
+                       ec_ALstatuscode2string(ec_slave[slave].ALstatuscode),
+                       sMasterCtx.diag.wkc, sMasterCtx.expected_wkc);
             }
-
-            if (!ec_group[currentgroup].docheckstate)
+            ec_close();
+            result = ethercat_salve_communication();
+            if (result == errECAT_Succ)
             {
-                printf("all slaves resumed OPERATIONAL.\n");
+                sMasterCtx.epoch++;
+                __DMB();
+                sMasterCtx.bus = EthercatBus_Cyclic;
+                ethercat_timer_start();
+            }
+            else
+            {
+                printf("EtherCAT recovery failed: %d\n", result);
+                vTaskDelay(500U);
             }
         }
-        vTaskDelay(10000);
+        vTaskDelay(10U);
     }
 }
 
