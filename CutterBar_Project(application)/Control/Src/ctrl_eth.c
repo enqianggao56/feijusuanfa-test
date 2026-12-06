@@ -26,7 +26,13 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN Define */
- 
+#define ETH_RX_BUFFER_COUNT     12U
+#define ETH_RX_FRAME_MAX_BYTES  1518U
+#define ETH_TX_TIMEOUT_MS       5U
+#define ETH_PHY_RESET_DELAY_MS  50U
+#define ETH_PHY_LINK_POLL_MS    50U
+#define ETH_PHY_LINK_TIMEOUT_MS 4000U
+
 /* USER CODE END Define */
 
 /* Private macro -------------------------------------------------------------*/
@@ -57,9 +63,9 @@ DP83848_IOCtx_t  DP83848_IOCtx = {
     ETH_PHY_IO_GetTick
 };
 
-RxBuffer_t RxBuff[12];
+__ALIGNED(32) RxBuffer_t RxBuff[ETH_RX_BUFFER_COUNT] __attribute__((section(".ETH_DMA_BUF")));
 static uint8_t RxBuffPos = 0;
-__ALIGNED(32) static uint8_t tx_buf[1536] __attribute__((section(".D2_SRAM1_2")));
+__ALIGNED(32) static uint8_t tx_buf[1536] __attribute__((section(".ETH_DMA_BUF")));
 static struct
 {
     // 发送任务在短临界区内独占缓冲；网口重新初始化时复位。
@@ -156,22 +162,9 @@ int32_t ETH_PHY_IO_GetTick(void)
 **/
 void HAL_ETH_RxAllocateCallback(uint8_t **buff)
 {
-    uint32_t offset = 0;
-    
     /* USER CODE BEGIN HAL ETH RxAllocateCallback */
-    struct pbuffer *p = &RxBuff[RxBuffPos++].pbuffer;
-    if (p)
-    {
-        offset =  offsetof(RxBuffer_t, buff);
-        /* Get the buff from the struct pbuf address. */
-        *buff = (uint8_t *)p + offset;
-        memset(*buff,0,1536);
-        RxBuffPos = RxBuffPos%12;
-    }
-    else
-    {
-        *buff = NULL;
-    }
+    *buff = RxBuff[RxBuffPos].buff;
+    RxBuffPos = (uint8_t)((RxBuffPos + 1U) % ETH_RX_BUFFER_COUNT);
     /* USER CODE END HAL ETH RxAllocateCallback */
 }
 
@@ -212,8 +205,8 @@ void HAL_ETH_RxLinkCallback(void **pStart, void **pEnd, uint8_t *buff, uint16_t 
         p->total_len += Length;
     }
 
-    /* Invalidate data cache because Rx DMA's writing to physical memory makes it stale. */
-    SCB_InvalidateDCache_by_Addr((uint32_t *)buff, Length);
+    // DMA 已交还非缓存缓冲，完成帧链更新后再由收包方读取。
+    __DMB();
 
     /* USER CODE END HAL ETH RxLinkCallback */
 }
@@ -221,6 +214,27 @@ void HAL_ETH_RxLinkCallback(void **pStart, void **pEnd, uint8_t *buff, uint16_t 
 /* USER CODE END 1 */
 
 /* USER CODE BEGIN 2 */
+/*********************************************************
+Name:    eth_delay_ms
+Funtion: 非实时网口初始化延时
+Input:   ms 延时毫秒数
+Output:  无
+Date:    2026-12-06
+Author:  Codex
+Other:   调度器运行时让出 CPU
+*********************************************************/
+static void eth_delay_ms(uint32_t ms)
+{
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING)
+    {
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+    else
+    {
+        HAL_Delay(ms);
+    }
+}
+
 /**
   * @brief In this function, the hardware should be initialized.
   * Called from ethernetif_init().
@@ -230,27 +244,42 @@ void HAL_ETH_RxLinkCallback(void **pStart, void **pEnd, uint8_t *buff, uint16_t 
   */
 void BSP_ETH_Init(void)
 {
-    uint32_t duplex, speed = 0;
-    int32_t PHYLinkState = 0;
+    uint32_t duplex, speed, wait_ms;
+    int32_t PHYLinkState = DP83848_STATUS_LINK_DOWN;
     ETH_MACConfigTypeDef MACConf = {0};
-      
+
+    // 仅建链或恢复任务独占网口时复位；丢弃上一轮未收完的帧链。
+    (void)HAL_ETH_Stop(&heth);
+    (void)HAL_ETH_DeInit(&heth);
+    (void)DP83848_DeInit(&DP83848);
+    memset(&heth.RxDescList, 0, sizeof(heth.RxDescList));
+    memset(&heth.TxDescList, 0, sizeof(heth.TxDescList));
+    RxBuffPos = 0U;
     MX_ETH_Init();
-    
-    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port,ETH_NRST_Pin,GPIO_PIN_RESET);
-    HAL_Delay(50);
-    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port,ETH_NRST_Pin,GPIO_PIN_SET);
-    HAL_Delay(50);
+    sEthTx.busy = 0U;
 
-    /* Initialize the RX POOL */
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_RESET);
+    eth_delay_ms(ETH_PHY_RESET_DELAY_MS);
+    HAL_GPIO_WritePin(ETH_NRST_GPIO_Port, ETH_NRST_Pin, GPIO_PIN_SET);
+    eth_delay_ms(ETH_PHY_RESET_DELAY_MS);
 
-    /* Set PHY IO functions */
     DP83848_RegisterBusIO(&DP83848, &DP83848_IOCtx);
-
-    /* Initialize the DP83848 ETH PHY */
-    DP83848_Init(&DP83848);
-//    HAL_Delay(5000);
-    
-    PHYLinkState = DP83848_GetLinkState(&DP83848);
+    if (DP83848_Init(&DP83848) != DP83848_STATUS_OK)
+    {
+        return;
+    }
+    for (wait_ms = 0U; wait_ms < ETH_PHY_LINK_TIMEOUT_MS; wait_ms += ETH_PHY_LINK_POLL_MS)
+    {
+        PHYLinkState = DP83848_GetLinkState(&DP83848);
+        if ((PHYLinkState == DP83848_STATUS_100MBITS_FULLDUPLEX) ||
+            (PHYLinkState == DP83848_STATUS_100MBITS_HALFDUPLEX) ||
+            (PHYLinkState == DP83848_STATUS_10MBITS_FULLDUPLEX) ||
+            (PHYLinkState == DP83848_STATUS_10MBITS_HALFDUPLEX))
+        {
+            break;
+        }
+        eth_delay_ms(ETH_PHY_LINK_POLL_MS);
+    }
 
     switch (PHYLinkState)
     {
@@ -345,7 +374,8 @@ int EthWrPacket(void *pBuff, int Len)
     taskEXIT_CRITICAL();
 
     memcpy(tx_buf, pBuff, (size_t)Len);
-    SCB_CleanDCache_by_Addr((uint32_t *)tx_buf, Len);
+    // 非缓存 SRAM3：交给 DMA 前完成本帧的全部写入。
+    __DSB();
     buffer.buffer = tx_buf;
     buffer.len = (uint32_t)Len;
     config.Attributes = ETH_TX_PACKETS_FEATURES_CRCPAD;
@@ -356,10 +386,10 @@ int EthWrPacket(void *pBuff, int Len)
     // 单段帧只用当前描述符；HAL 启动 DMA 后会推进环索引。
     index = heth.TxDescList.CurTxDesc;
     desc = (ETH_DMADescTypeDef *)heth.TxDescList.TxDesc[index];
-    status = HAL_ETH_Transmit(&heth, &config, 1U);
-    if ((status != HAL_OK) && (index != heth.TxDescList.CurTxDesc))
+    status = HAL_ETH_Transmit(&heth, &config, ETH_TX_TIMEOUT_MS);
+    if ((status != HAL_OK) && ((desc->DESC3 & ETH_DMATXNDESCWBF_OWN) != 0U))
     {
-        // DMA 已启动，超时或总线错误后仅允许网口重新初始化时解锁。
+        // DMA 仍占用 tx_buf，保留 busy，由 EtherCat_Initial/BSP_ETH_Init 停机复位后释放。
         return -1;
     }
     if ((status != HAL_OK) || ((desc->DESC3 & ETH_DMATXNDESCWBF_ES) != 0U))
@@ -378,25 +408,18 @@ int EthWrPacket(void *pBuff, int Len)
  * @retval: 
  * @note:   
 **/
-int EthRdPacket(void* pBuff)
+int EthRdPacket(void *pBuff)
 {
-    HAL_StatusTypeDef HalStatus;   
     struct pbuffer *p = NULL;
-    void *buffer = NULL;
-    
-    HalStatus = HAL_ETH_ReadData(&heth, (void**)&p);
-    if (HalStatus == HAL_OK) 
+
+    if ((pBuff != NULL) && (HAL_ETH_ReadData(&heth, (void **)&p) == HAL_OK) &&
+        (p != NULL) && (p->len > 0U) && (p->len <= ETH_RX_FRAME_MAX_BYTES))
     {
-        if (p != NULL)
-        {
-            buffer = (uint8_t *)p + offsetof(RxBuffer_t, buff);
-            memcpy(pBuff,buffer,p->len);
-            
-            return p->len;
-        }
+        memcpy(pBuff, (uint8_t *)p + offsetof(RxBuffer_t, buff), p->len);
+        return (int)p->len;
     }
-    return 0; 
-}  
+    return 0;
+}
 
 /* USER CODE END 3 */
 

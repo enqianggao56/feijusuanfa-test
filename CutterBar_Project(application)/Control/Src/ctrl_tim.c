@@ -203,9 +203,29 @@ Other:   无
 *********************************************************/
 void ethercat_timer_start(void)
 {
+    uint32_t apb1_prescaler = RCC->D2CFGR & RCC_D2CFGR_D2PPRE1;
+    uint32_t timer_hz = HAL_RCC_GetPCLK1Freq();
+
+    // APB1 不分频时取 PCLK1；分频时取 2 倍，TIMPRE 置位且至少四分频时取 4 倍。
+    if (apb1_prescaler >= RCC_D2CFGR_D2PPRE1_DIV4 && (RCC->CFGR & RCC_CFGR_TIMPRE) != 0U)
+    {
+        timer_hz *= 4U;
+    }
+    else if (apb1_prescaler >= RCC_D2CFGR_D2PPRE1_DIV2)
+    {
+        timer_hz *= 2U;
+    }
+
+    // 计数周期必须是 100 ns；拒绝不足 10 MHz 或不能整除的时钟，避免锁相基准漂移。
+    if ((timer_hz < ETHERCAT_TIM_COUNTER_HZ) || ((timer_hz % ETHERCAT_TIM_COUNTER_HZ) != 0U))
+    {
+        Error_Handler();
+        return;
+    }
+
     __HAL_RCC_TIM2_CLK_ENABLE();
     TIM2->CR1 = TIM_CR1_ARPE | TIM_CR1_URS;
-    TIM2->PSC = 19U;
+    TIM2->PSC = timer_hz / ETHERCAT_TIM_COUNTER_HZ - 1U;
     TIM2->ARR = ETHERCAT_TIM_COUNTER_HZ / 1000U - 1U;
     TIM2->EGR = TIM_EGR_UG;
     TIM2->SR = 0U;

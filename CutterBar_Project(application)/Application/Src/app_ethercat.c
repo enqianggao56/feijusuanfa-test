@@ -32,7 +32,7 @@
 #define CONTROLWORD_MASK_STATE_COMMAND 0x000FU // 位 0..3 为 CiA 402 状态控制位
 #define CONTROLWORD_MASK_ENABLE_HALT 0x010FU // 位 0..3 为状态命令，位 8 为 Halt
 #define CONTROLWORD_MASK_PP_OPTIONS 0x0060U // PP 位 5 为立即更新，位 6 为相对定位
-#define ETHERCAT_AL_STATE_MASK 0x001FU // AL 状态低四位及错误指示位
+#define ETHERCAT_AL_STATE_MASK 0x000FU // 状态在低四位，AL Error 由 EC_STATE_ERROR 单独判定
 #define ETHERCAT_NS_PER_SECOND 1000000000LL
 #define ETHERCAT_DC_ARR_LIMIT_DIV 50U // 单周期最多调整标称周期的 2%
 #define ETHERCAT_DC_KP_DIV 5LL
@@ -45,6 +45,7 @@
 #define ETHERCAT_DC_COPY_TIME_NS  62500U
 #define ETHERCAT_DC_RX_MARGIN_NS  50000U
 #define ETHERCAT_DC_LOCK_ERROR_NS 10000
+#define ETHERCAT_DC_UNLOCK_ERROR_NS 40000
 #define ETHERCAT_DC_LOCK_CYCLES   50U
 #define ETHERCAT_DC_BAD_CYCLES    5U
 #define ETHERCAT_WKC_BAD_CYCLES   3U
@@ -53,6 +54,7 @@
 #define ETHERCAT_FAULT_RETRIES    3U
 #define ETHERCAT_FAULT_RESET_WAIT_CYCLES 100U
 #define ETHERCAT_DC_WARMUP_CYCLES 2000U
+#define ETHERCAT_OP_WAIT_CYCLES   2000U
 
 #if ETHERCAT_PDO_RX_BUDGET_US <= ETHERCAT_AL_BUDGET_US || ETHERCAT_PDO_RX_BUDGET_US >= 1000U
 #error Invalid EtherCAT cyclic receive budget
@@ -61,8 +63,6 @@
 typedef enum
 {
     EthercatBus_Cyclic,
-    EthercatBus_ServiceRequested,
-    EthercatBus_Service,
     EthercatBus_StopPending,
     EthercatBus_Recovery,
 } eEthercatBus;
@@ -71,7 +71,22 @@ typedef enum
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+typedef enum
+{
+    EcatOp_WaitDcLock = 0,
+    EcatOp_WaitOpConfirm,
+    EcatOp_Running,
+} eEthercatOpState;
 
+// 仅 PDO 任务读写，每次重建链路都从第一站重新确认。
+struct EthercatOpContext
+{
+    eEthercatOpState state;
+    uint32_t wait_cycles;
+    uint32_t poll_cycles;
+    int poll_slave;
+    int confirmed;
+};
 
 /* USER CODE END PTD */
 
@@ -227,14 +242,16 @@ static struct
     volatile uint32_t result_version;
     // 控制、PDO、恢复任务按总线状态移交所有权。
     volatile eEthercatBus bus;
-    // PDO 写，控制任务读。
+    // 运行期关闭非周期维护，仅供诊断读取。
     volatile uint32_t can_service;
-    // 控制或恢复任务交还总线前递增，PDO 读取。
+    // 恢复任务交还总线前递增，PDO 读取。
     volatile uint32_t epoch;
     // PDO 更新锁定状态及故障版本，控制任务读取。
     volatile uint32_t dc_locked;
+    volatile uint32_t op_ready;
     volatile uint32_t fault_version;
     // 初始化或恢复时配置，周期运行时只读。
+    int safeop_wkc;
     int expected_wkc;
     // PDO 任务写，诊断任务和 Watch 读取。
     struct
@@ -411,6 +428,11 @@ int object_dirctionary_pdo_configuration(uint16_t slave)
         (void)ethercat_sdo_verify(slave, 0x1C32U, 3U, 4, ETHERCAT_DC_SM_SHIFT_NS);
         (void)ethercat_sdo_verify(slave, 0x1C33U, 3U, 4, ETHERCAT_DC_SM_SHIFT_NS);
     }
+    if (!ec_slave[slave].hasdc)
+    {
+        return false;
+    }
+    ec_dcsync0(slave, TRUE, ETHERCAT_DC_CYCLE_NS, ETHERCAT_DC_SYNC0_SHIFT_NS);
     sAxisCtx[slave - 1U].pdo_configured = 1U;
     return true;
 }
@@ -728,7 +750,9 @@ uint8_t servomotor_control(int slave, ServoRunning *servoParams)
     struct ServoEcatCtrl *command = servoParams->gEcatCtrl;
     struct ServoRunningTarget *target = servoParams->gControl;
     uint16_t status = input->StatusWord;
-    uint16_t state = status & STATUSWORD_MASK_STATE;
+    // SwitchOnDisabled 忽略位 5，统一解码后供状态上报及控制字分支使用。
+    uint16_t state = ((status & STATUSWORD_MASK_INIT) == STATUSWORD_STATE_SWITCHEDONDISABLED) ?
+                     STATUSWORD_STATE_SWITCHEDONDISABLED : (status & STATUSWORD_MASK_STATE);
     uint16_t word = output->ControlWord;
     int mode = input->ModeOfOperationDisplay;
     eServoStates previous_state = servoParams->gCurStatus;
@@ -874,7 +898,7 @@ uint8_t servomotor_control(int slave, ServoRunning *servoParams)
                             result = InsRetSucc;
                         }
                         else if ((mode == (int)command->runningMode) &&
-                                 (sMasterCtx.dc_locked != 0U))
+                                 (sMasterCtx.dc_locked != 0U) && (sMasterCtx.op_ready != 0U))
                         {
                             word = CONTROLWORD_COMMAND_ENABLEOPERATION;
                         }
@@ -917,7 +941,7 @@ uint8_t servomotor_control(int slave, ServoRunning *servoParams)
         (sAxisCtx[slave].fault_latched == 0U))
     {
         if ((mode == CyclicSyncPosition) && (output->ModeofOperation == CyclicSyncPosition) &&
-            (sMasterCtx.dc_locked != 0U) && (sAxisCtx[slave].csp_aligned != 0U))
+            (sMasterCtx.dc_locked != 0U) && (sMasterCtx.op_ready != 0U) && (sAxisCtx[slave].csp_aligned != 0U))
         {
             position = output->TargetPostion;
             motion_result = motion_csp_step(input->PositionActualValue, input->VelocityActualValue, &position);
@@ -1009,7 +1033,8 @@ static int ethercat_dc_readback(uint16_t slave)
     {
         size = sizeof(sync_type);
         if ((ec_SDOread(slave, index, 1U, FALSE, &size, &sync_type, EC_TIMEOUTRXM) <= 0) ||
-            (size != (int)sizeof(sync_type)) || (sync_type != 2U))
+            (size != (int)sizeof(sync_type)) ||
+            ((sync_type != 2U) && !((index == 0x1C33U) && (sync_type == 0x0022U))))
         {
             printf("EtherCAT slave %u %04x:01 is not DC Sync0\n", (unsigned)slave, (unsigned)index);
             return false;
@@ -1070,7 +1095,7 @@ static int ethercat_dc_readback(uint16_t slave)
 
 /*********************************************************
 Name:    ethercat_salve_communication
-Funtion: 配置过程映射、分布时钟并进入 OP
+Funtion: 配置分布时钟和过程映射，在 SAFE_OP 向周期任务移交总线
 Input:   无
 Output:  EtherCAT 初始化结果
 Date:    2026-12-05
@@ -1079,7 +1104,7 @@ Other:   无
 *********************************************************/
 int ethercat_salve_communication(void)
 {
-    int slave, attempt;
+    int slave;
 
     if (ec_init("ethercat0") == 0)
     {
@@ -1094,8 +1119,13 @@ int ethercat_salve_communication(void)
         return errECAT_Network;
     }
 
+    if (!ec_configdc())
+    {
+        return errECAT_CFG;
+    }
     for (slave = 1; slave <= ec_slavecount; slave++)
     {
+        sAxisCtx[slave - 1].pdo_configured = 0U;
         ec_slave[slave].PO2SOconfig = object_dirctionary_pdo_configuration;
     }
     IOmapSize = ec_config_map(IOmap);
@@ -1113,18 +1143,6 @@ int ethercat_salve_communication(void)
         }
     }
 
-    if (!ec_configdc())
-    {
-        return errECAT_CFG;
-    }
-    for (slave = 1; slave <= ec_slavecount; slave++)
-    {
-        if (!ec_slave[slave].hasdc)
-        {
-            return errECAT_CFG;
-        }
-        ec_dcsync0((uint16_t)slave, TRUE, ETHERCAT_DC_CYCLE_NS, ETHERCAT_DC_SYNC0_SHIFT_NS);
-    }
     if (ec_statecheck(0U, EC_STATE_SAFE_OP, EC_TIMEOUTSTATE) != EC_STATE_SAFE_OP)
     {
         return errECAT_SPState;
@@ -1140,22 +1158,10 @@ int ethercat_salve_communication(void)
         memset(outputs[slave - 1], 0, sizeof(PDO_Output));
     }
 
-    ec_send_processdata();
-    ec_receive_processdata(EC_TIMEOUTRET);
-    ec_slave[0].state = EC_STATE_OPERATIONAL;
-    ec_writestate(0U);
-    for (attempt = 0; attempt < 200; attempt++)
-    {
-        ec_send_processdata();
-        ec_receive_processdata(EC_TIMEOUTRET);
-        if (ec_statecheck(0U, EC_STATE_OPERATIONAL, EC_TIMEOUTRET) == EC_STATE_OPERATIONAL)
-        {
-            sMasterCtx.expected_wkc = ec_group[0].outputsWKC * 2 + ec_group[0].inputsWKC;
-            return errECAT_Succ;
-        }
-        vTaskDelay(1U);
-    }
-    return errECAT_OPState;
+    sMasterCtx.can_service = 0U;
+    sMasterCtx.safeop_wkc = ec_group[0].inputsWKC;
+    sMasterCtx.expected_wkc = ec_group[0].outputsWKC * 2 + ec_group[0].inputsWKC;
+    return errECAT_Succ;
 }
 
 /* USER CODE END 1 */
@@ -1188,7 +1194,6 @@ Other:   无
 *********************************************************/
 void ethercat_control_process(void *pvParameters)
 {
-    struct ServoRegister reg;
     struct ServoMessage result = {0};
     uint32_t result_seen = 0U, fault_seen = 0U, version;
     uint8_t started = 0U, result_pending = 0U;
@@ -1237,7 +1242,7 @@ void ethercat_control_process(void *pvParameters)
 
     while (1)
     {
-        if ((sMasterCtx.dc_locked != 0U) && (started == 0U))
+        if ((started == 0U) && (sMasterCtx.dc_locked != 0U) && (sMasterCtx.op_ready != 0U))
         {
             started = (ethercat_publish_state(EcatStartSucc) == pdTRUE);
         }
@@ -1265,29 +1270,6 @@ void ethercat_control_process(void *pvParameters)
         {
             result_pending = 0U;
         }
-        if (sMasterCtx.bus == EthercatBus_Service)
-        {
-            if ((xQueueReceive(qMsgServoReg, &reg, 0U) == pdTRUE) && !object_dirctionary_write(&reg))
-            {
-                printf("EtherCAT manual SDO failed at %04x:%02x\n",
-                       (unsigned)reg.main_addr, (unsigned)reg.sub_addr);
-            }
-            sMasterCtx.epoch++;
-            __DMB();
-            sMasterCtx.bus = EthercatBus_Cyclic;
-        }
-        else if ((sMasterCtx.can_service != 0U) && (sMasterCtx.bus == EthercatBus_Cyclic) &&
-                 (uxQueueMessagesWaiting(qMsgServoReg) != 0U))
-        {
-            // 请求只可从周期态发出，避免覆盖实时任务刚发布的恢复请求
-            taskENTER_CRITICAL();
-            if (sMasterCtx.bus == EthercatBus_Cyclic)
-            {
-                sMasterCtx.bus = EthercatBus_ServiceRequested;
-            }
-            taskEXIT_CRITICAL();
-        }
-
         for (slave = 0; slave < ALL_OF_SLAVES; slave++)
         {
             version = sAxisCtx[slave].ctrl_version + 1U;
@@ -1379,6 +1361,7 @@ static void ethercat_pdo_stop(void)
     for (slave = 0; slave < ALL_OF_SLAVES; slave++)
     {
         outputs[slave]->ControlWord = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+        gServoRunning[slave].gCurStatus = ServoState_Init;
         gServoRunning[slave].gEcatCtrl = NULL;
         gServoRunning[slave].gControl = NULL;
         sAxisCtx[slave].ctrl_seen = sAxisCtx[slave].ctrl_version;
@@ -1387,6 +1370,7 @@ static void ethercat_pdo_stop(void)
         sAxisCtx[slave].csp_aligned = 0U;
         sAxisCtx[slave].pp_await_ack = 0U;
     }
+    sMasterCtx.op_ready = 0U;
     sMasterCtx.dc_locked = 0U;
     sMasterCtx.can_service = 0U;
     sMasterCtx.fault_version++;
@@ -1397,12 +1381,12 @@ static void ethercat_pdo_stop(void)
 Name:    ethercat_pdo_axis
 Funtion: 读取轴指令快照并发布状态机结果
 Input:   slave 应用层从站索引
-Output:  轴已失能并允许维护
+Output:  无
 Date:    2026-12-05
 Author:  Codex
 Other:   无
 *********************************************************/
-static uint8_t ethercat_pdo_axis(int slave)
+static void ethercat_pdo_axis(int slave)
 {
     uint32_t version = sAxisCtx[slave].ctrl_version;
     ServoRunning *servo = &gServoRunning[slave];
@@ -1444,7 +1428,74 @@ static uint8_t ethercat_pdo_axis(int slave)
         __DMB();
         sMasterCtx.result_version++;
     }
-    return (servo->gCurStatus == ServoState_SwitchOnDisabled) && (servo->gEcatCtrl == NULL);
+}
+
+/*********************************************************
+Name:    ethercat_op_step
+Funtion: 在周期 PDO 之后请求、确认或监视全站 OP 状态
+Input:   op 周期任务私有状态，poll_state 本拍是否预留 AL 读预算
+Output:  正常返回 true，需要停机恢复时返回 false
+Date:    2026-12-06
+Author:  Codex
+Other:   每拍最多一次 AL 访问，等待确认时仍连续发送失能 PDO
+*********************************************************/
+static int ethercat_op_step(struct EthercatOpContext *op, uint8_t poll_state)
+{
+    uint16_t al_state = 0U;
+    uint16_t al_ctrl = htoes(EC_STATE_OPERATIONAL);
+    int al_wkc;
+
+    if (op->state == EcatOp_WaitDcLock)
+    {
+        if (sMasterCtx.dc_locked != 0U)
+        {
+            // 仅在初锁边沿广播一次；是否已切 OP 以各站 AL 回读和过程 WKC 为准。
+            (void)ec_BWR(0x0000U, ECT_REG_ALCTL, sizeof(al_ctrl), &al_ctrl, ETHERCAT_AL_BUDGET_US);
+            op->state = EcatOp_WaitOpConfirm;
+        }
+        return true;
+    }
+
+    if (poll_state)
+    {
+        op->poll_cycles = 0U;
+        al_wkc = ec_FPRD(ec_slave[op->poll_slave].configadr, ECT_REG_ALSTAT, sizeof(al_state),
+                         &al_state, ETHERCAT_AL_BUDGET_US);
+        op->poll_slave = (op->poll_slave < ec_slavecount) ? op->poll_slave + 1 : 1;
+        al_state = etohs(al_state);
+        if ((al_wkc > 0) && ((al_state & EC_STATE_ERROR) != 0U))
+        {
+            return false;
+        }
+        if (op->state == EcatOp_Running)
+        {
+            return (al_wkc <= 0) || ((al_state & ETHERCAT_AL_STATE_MASK) == EC_STATE_OPERATIONAL);
+        }
+
+        // 轮询一圈均为有效 OP 才确认全站；漏回包或仍在 SAFE_OP 时重新累计。
+        if ((al_wkc <= 0) || ((al_state & ETHERCAT_AL_STATE_MASK) != EC_STATE_OPERATIONAL))
+        {
+            op->confirmed = 0;
+        }
+        else if (op->confirmed < ec_slavecount)
+        {
+            op->confirmed++;
+        }
+    }
+
+    if (op->state == EcatOp_WaitOpConfirm)
+    {
+        if ((op->confirmed == ec_slavecount) && (sMasterCtx.diag.wkc >= sMasterCtx.expected_wkc))
+        {
+            op->state = EcatOp_Running;
+            sMasterCtx.op_ready = 1U;
+        }
+        else if (++op->wait_cycles >= ETHERCAT_OP_WAIT_CYCLES)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /*********************************************************
@@ -1459,20 +1510,21 @@ Other:   无
 void ethercat_pdo_process(void *pvParameters)
 {
     uint32_t frames, rx_budget, notifications, cycle_sequence;
-    uint32_t epoch = 0U, al_poll = 0U, warmup_cycles = 0U;
+    const struct EthercatOpContext initial_op = {.state = EcatOp_WaitDcLock, .poll_slave = 1};
+    struct EthercatOpContext op = initial_op;
+    uint32_t epoch = 0U, warmup_cycles = 0U;
     uint32_t dc_good = 0U, dc_bad = 0U;
-    uint16_t al_state;
-    int32_t phase, integral = 0;
+    int32_t phase, phase_limit, integral = 0;
     int64_t last_dc_time = 0;
-    int slave, receive_ok, al_slave = 1;
+    int slave, receive_ok, required_wkc;
     uint32_t late_cycles = 0U;
-    uint8_t poll_state, all_disabled, op_lost, phase_seen = 0U;
+    uint8_t poll_state, was_ready, phase_seen = 0U;
 
     (void)pvParameters;
     while (1)
     {
         notifications = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        if ((sMasterCtx.bus == EthercatBus_Service) || (sMasterCtx.bus == EthercatBus_Recovery))
+        if (sMasterCtx.bus == EthercatBus_Recovery)
         {
             continue;
         }
@@ -1480,25 +1532,15 @@ void ethercat_pdo_process(void *pvParameters)
         // 先发送上一周期目标，再按剩余预算接收反馈。
         cycle_sequence = gEthercatTimerSequence;
         ec_send_processdata();
-        poll_state = (++al_poll >= ETHERCAT_AL_POLL_CYCLES);
-        frames = ecx_context.idxstack->pushed;
-        rx_budget = ETHERCAT_PDO_RX_BUDGET_US - (poll_state ? ETHERCAT_AL_BUDGET_US : 0U);
-        sMasterCtx.diag.wkc = ec_receive_processdata((int)(rx_budget / ((frames > 0U) ? frames : 1U)));
-        if (sMasterCtx.bus == EthercatBus_StopPending)
-        {
-            // 停机 PDO 已尝试发送，将 SOEM 所有权移交给状态任务
-            __DMB();
-            sMasterCtx.bus = EthercatBus_Recovery;
-            continue;
-        }
-
         if (epoch != sMasterCtx.epoch)
         {
             epoch = sMasterCtx.epoch;
             last_dc_time = 0;
             warmup_cycles = 0U;
             late_cycles = 0U;
-            al_slave = 1;
+            op = initial_op;
+            notifications = 1U; // 恢复期间积压的通知不属于新一轮 PDO 周期。
+            sMasterCtx.op_ready = 0U;
             dc_good = 0U;
             dc_bad = 0U;
             integral = 0;
@@ -1514,7 +1556,25 @@ void ethercat_pdo_process(void *pvParameters)
             }
         }
 
-        receive_ok = sMasterCtx.diag.wkc >= sMasterCtx.expected_wkc;
+        poll_state = (op.state != EcatOp_WaitDcLock) && (++op.poll_cycles >= ETHERCAT_AL_POLL_CYCLES);
+        frames = ecx_context.idxstack->pushed;
+        rx_budget = ETHERCAT_PDO_RX_BUDGET_US;
+        // 满足第 50 个锁相样本时本拍需发 BWR；它和轮询 FPRD 共用 75 us 预算。
+        if (poll_state || ((op.state == EcatOp_WaitDcLock) && (dc_good == ETHERCAT_DC_LOCK_CYCLES - 1U)))
+        {
+            rx_budget -= ETHERCAT_AL_BUDGET_US;
+        }
+        sMasterCtx.diag.wkc = ec_receive_processdata((int)(rx_budget / ((frames > 0U) ? frames : 1U)));
+        if (sMasterCtx.bus == EthercatBus_StopPending)
+        {
+            // 停机 PDO 已尝试发送，将 SOEM 所有权移交给状态任务。
+            __DMB();
+            sMasterCtx.bus = EthercatBus_Recovery;
+            continue;
+        }
+
+        required_wkc = (op.state == EcatOp_Running) ? sMasterCtx.expected_wkc : sMasterCtx.safeop_wkc;
+        receive_ok = sMasterCtx.diag.wkc >= required_wkc;
         if (receive_ok)
         {
             sMasterCtx.diag.wkc_loss = 0U;
@@ -1524,7 +1584,8 @@ void ethercat_pdo_process(void *pvParameters)
             sMasterCtx.diag.wkc_loss++;
         }
         // 只用新鲜 DC 样本更新锁相环。
-        phase = ETHERCAT_DC_LOCK_ERROR_NS + 1;
+        phase_limit = (sMasterCtx.dc_locked != 0U) ? ETHERCAT_DC_UNLOCK_ERROR_NS : ETHERCAT_DC_LOCK_ERROR_NS;
+        phase = phase_limit + 1; // 丢帧或重复时间戳也按一次无效样本计。
         if (receive_ok && (ec_DCtime != last_dc_time))
         {
             last_dc_time = ec_DCtime;
@@ -1539,11 +1600,11 @@ void ethercat_pdo_process(void *pvParameters)
             }
             phase_seen = 1U;
         }
-        if ((phase >= -ETHERCAT_DC_LOCK_ERROR_NS) && (phase <= ETHERCAT_DC_LOCK_ERROR_NS) &&
+        if ((phase >= -phase_limit) && (phase <= phase_limit) &&
             (notifications == 1U))
         {
             dc_bad = 0U;
-            if ((dc_good < ETHERCAT_DC_LOCK_CYCLES) && (++dc_good == ETHERCAT_DC_LOCK_CYCLES))
+            if ((sMasterCtx.dc_locked == 0U) && (++dc_good == ETHERCAT_DC_LOCK_CYCLES))
             {
                 sMasterCtx.dc_locked = 1U;
             }
@@ -1557,17 +1618,6 @@ void ethercat_pdo_process(void *pvParameters)
             }
         }
 
-        op_lost = 0U;
-        if (poll_state)
-        {
-            al_poll = 0U;
-            // 每个轮询窗口只读一个站，保持固定报文预算。
-            al_state = 0U;
-            op_lost = (ec_FPRD(ec_slave[al_slave].configadr, ECT_REG_ALSTAT, sizeof(al_state),
-                              &al_state, ETHERCAT_AL_BUDGET_US) > 0) &&
-                      ((etohs(al_state) & ETHERCAT_AL_STATE_MASK) != EC_STATE_OPERATIONAL);
-            al_slave = (al_slave < ec_slavecount) ? al_slave + 1 : 1;
-        }
         if (notifications > 1U)
         {
             late_cycles++;
@@ -1578,20 +1628,41 @@ void ethercat_pdo_process(void *pvParameters)
             warmup_cycles++;
         }
         // 总线、锁相或实时期限失效时冻结运动。
-        if (op_lost || (warmup_cycles >= ETHERCAT_DC_WARMUP_CYCLES) || (sMasterCtx.diag.wkc_loss >= ETHERCAT_WKC_BAD_CYCLES) ||
+        if ((warmup_cycles >= ETHERCAT_DC_WARMUP_CYCLES) || (sMasterCtx.diag.wkc_loss >= ETHERCAT_WKC_BAD_CYCLES) ||
             ((sMasterCtx.dc_locked != 0U) && (dc_bad >= ETHERCAT_DC_BAD_CYCLES)) ||
             (late_cycles >= ETHERCAT_MISSED_CYCLE_LIMIT))
         {
             ethercat_pdo_stop();
             continue;
         }
-        all_disabled = 0U;
+        was_ready = (sMasterCtx.op_ready != 0U);
+        if (!ethercat_op_step(&op, poll_state))
+        {
+            ethercat_pdo_stop();
+            continue;
+        }
+        if (!was_ready && (sMasterCtx.op_ready != 0U))
+        {
+            // Watch 的稳态相差极值及 ARR 限幅从进入 OP 后的首个 DC 样本起统计。
+            phase_seen = 0U;
+            sMasterCtx.diag.dc_phase_min = 0;
+            sMasterCtx.diag.dc_phase_max = 0;
+            sMasterCtx.diag.dc_arr_clamps = 0U;
+        }
         if (receive_ok)
         {
-            all_disabled = 1U;
             for (slave = 0; slave < ALL_OF_SLAVES; slave++)
             {
-                all_disabled &= ethercat_pdo_axis(slave);
+                if (op.state == EcatOp_Running)
+                {
+                    ethercat_pdo_axis(slave);
+                }
+                else
+                {
+                    // 锁相和等待全站 OP 期间持续发送失能指令，目标跟随最近有效反馈。
+                    outputs[slave]->ControlWord = CONTROLWORD_COMMAND_DISABLEVOLTAGE;
+                    outputs[slave]->TargetPostion = inputs[slave]->PositionActualValue;
+                }
             }
         }
         if (cycle_sequence != gEthercatTimerSequence)
@@ -1611,13 +1682,6 @@ void ethercat_pdo_process(void *pvParameters)
         else if (notifications == 1U)
         {
             late_cycles = 0U;
-        }
-        sMasterCtx.can_service = all_disabled;
-        if ((all_disabled != 0U) && (sMasterCtx.bus == EthercatBus_ServiceRequested))
-        {
-            sMasterCtx.dc_locked = 0U;
-            __DMB();
-            sMasterCtx.bus = EthercatBus_Service;
         }
     }
 }
@@ -1650,6 +1714,7 @@ void ethrecat_status_process(void *pvParameters)
                        sMasterCtx.diag.wkc, sMasterCtx.expected_wkc);
             }
             ec_close();
+            EtherCat_Initial();
             result = ethercat_salve_communication();
             if (result == errECAT_Succ)
             {
